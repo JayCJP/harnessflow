@@ -1,6 +1,6 @@
 # 技术栈与编码风格：初始化 → 消费 → 更新 全链路方案
 
-> 状态：待评审 | 提出于 2026-11-30 | 关联实现：`plugins/harness/skills/kb-init`、`kb-query`、`kb-update`、`scripts/services/prompt-builder.js`
+> 状态：已评审（2026-11-30，7 处修正 R1-R7 已并入正文，见「〇之二、评审修订记录」）| 提出于 2026-11-30 | 关联实现：`plugins/harness/skills/kb-init`、`kb-query`、`kb-update`、`scripts/services/prompt-builder.js`
 >
 > 与 [KB_DESIGN_知识库设计调研与优化参考.md](./KB_DESIGN_知识库设计调研与优化参考.md) 的分工：
 > KB_DESIGN 管**检索与治理**（时序有效性、过期标记、向量检索、评估闭环）；
@@ -22,6 +22,22 @@
 | 更新 | `kb-update` 只按 git diff 更新业务域文档 | 规范变更无人捕获 |
 
 一句话：**当前知识库沉淀的是「业务怎么实现」，没有沉淀「这个项目怎么写代码」。**
+
+---
+
+## 〇之二、评审修订记录（2026-11-30）
+
+实现前对照既有代码逐条验证，发现 7 处方案缺陷，修正如下（正文已按修正版改写）：
+
+| # | 原方案问题 | 验证证据 | 修正 |
+|---|-----------|---------|------|
+| R1 | 3.4「收尾自检五件套」逻辑不成立：`overview.md` / `meta.yaml` 由 AI 在脚本**之后**生成，脚本末尾自检必然失败 | kb-init 现不生成这两文件（Step 3/5 交给 AI） | 脚本只自检自身产物；`overview.md` / `meta.yaml` 骨架改为脚本直接生成（见 3.4） |
+| R2 | 「指纹写进 meta.yaml」不成立：`kb-update.cjs` 从不写 meta.yaml（`git.hash` 也是 AI 写的），kb-init 也不生成 meta.yaml | grep `kb-update.cjs` 无 writeFile；`git.hash` 仅被解析 | kb-init 提供 `--refresh-profile` 子命令：重抽 SUMMARY 与旧值 diff。扫描逻辑只在 kb-init 一处，不复制到 kb-update（见五） |
+| R3 | SUMMARY 示例混入 AI 判断（「Options API 为主」），违背「脚本单写」原则 | — | SUMMARY 只放脚本事实；判断性内容归 CUSTOM 区 |
+| R4 | 规则抽取对 JS 配置无效：本仓库 `eslint.config.js` 就是 `neostandard` 共享配置，正则抽不到规则值，会误报 | `plugins/harness/eslint.config.js` 内容为 flat config + neostandard | 只解析 JSON/INI；JS 配置只记录「引用的共享基座 + 显式关闭的规则」；抽不到写「未能静态解析」，**禁止**写「未配置」（见 3.2） |
+| R5 | `scripts/lib/kb-profile.js` 会成为第三份 KB root 定位，而 `scripts/services/context-refresh.js:459` 已有一份且已是多仓遍历 | grep `llm-knowledge` 命中 context-refresh | 抽成共享函数两处共用；多仓按「各仓读各自知识库」实现，**替代**原「stack.md 按 `## <repo>` 分节」的设计——各仓技术栈不同，分节本身是错的（见 4.2） |
+| R6 | 「0 域非零退出」是事前硬拦，空项目/空库是合法场景 | — | 改为 warning + JSON `warnings` 字段，不阻断（见 3.3） |
+| R7 | `common/overview.template.md` 标题是「<域名> — 模块总览」，是**域级**模板；`kb-query` L1 读的是 KB 根的**顶层** `overview.md`，kb-init Step 3 却让 AI 拿域级模板生成顶层文档 | 模板内容 vs kb-query SKILL L1 描述 | 顶层 `overview.md` 改由脚本生成骨架：域地图（DOMAINS 块）的域列按真实目录产出，关键词列留给 AI（见 3.4） |
 
 ---
 
@@ -48,7 +64,7 @@
 
 <!-- SUMMARY:START -->
 - 语言/运行时: TypeScript 5.4 / Node 20.11 (engines)
-- 框架: Vue 3.4 (Options API 为主) + Vite 5
+- 框架: vue ^3.4.21 | 路由: vue-router ^4.2.0
 - UI/样式: Element Plus 2.7 / SCSS + BEM
 - 状态: Pinia 2.1 | 测试: Vitest 1.6 | 包管理: pnpm 9 (pnpm-lock.yaml)
 - 关键命令: dev=vite | lint=eslint src --ext .ts,.vue | test=vitest run
@@ -63,6 +79,9 @@
 ### 升级注意事项
 <!-- CUSTOM:END -->
 ```
+
+> R3 修正：SUMMARY 只放**脚本事实**（版本 range 原样、命令原文、配置值）。
+> 判断性内容（如「以 Options API 为主」「SCSS + BEM」这类观察）归 CUSTOM 区 —— 脚本单写才可信。
 
 ### 2.2 `common/conventions.md`（改造既有文件）
 
@@ -132,24 +151,39 @@
 - editorconfig：`indent_style` / `indent_size` / `max_line_length`
 - tsconfig：`strict` / `paths`
 
-抽到写 SUMMARY，抽不到留空并标注「未配置」——**不要用 AI 猜**。
+R4 修正 —— **只解析 JSON / INI 这类可确定性解析的格式**（`.eslintrc.json`、`.prettierrc`、`.editorconfig`、`tsconfig.json`、`biome.json`）。
+JS 形式的配置（`eslint.config.js`、`.eslintrc.js`、flat config）是可执行代码，规则值无法静态求值（如本插件自己的 `eslint.config.js` 就是 `neostandard` 共享配置）——这类文件只记录两项确定性事实：
+
+- 「引用了哪个共享基座」（require/import 与 extends 的配置包名）
+- 「显式关闭了哪些规则」（`rule: 'off'` 语义无歧义）
+
+抽不到时如实写「未能静态解析」，**禁止写「未配置」** —— 抽不到只说明无法静态解析，不代表项目没有这条规范；猜出来的规则比没有规则更危险。
 
 ### 3.3 同批修掉实测缺陷（均为几十行内）
 
 | 缺陷 | 证据 | 修法 |
 |------|------|------|
-| plugin 在自身根目录域为 0 | `kb-init.cjs:71-79` 只找 `plugins/<子目录>`；实测在 `plugins/harness/` 跑 `--dry-run` 得 `"domains": []` | 先判 cwd 有 `plugin.json` / `agents/`+`scripts/` 则 `source_root="."` |
-| 域为 0 仍报「完成」 | 实测退出码 0、打印「创建 11」 | 0 域 → 非零退出 + 提示 `--project-type` |
-| backend / library 模板是假象 | `selectTemplates` 声明 8 个，实测只落 6 个 | 补 `templates/backend`、`templates/library` 两套（各 2-3 个空模板），或从 `selectTemplates` 删除 |
-| `--force` 冲掉 AI 内容 | `kb-init.cjs:370` 整文件重写 `conventions.md` | 只重写 SUMMARY 块，保留 CUSTOM 区 |
-| overview 缺「技术栈 / 域地图」 | 模板无此章节，但 `SKILL.md:81` 与 `kb-query` L1 都要求 | 模板补两节；技术栈节只放**指向 stack.md 的链接**，不复制内容 |
+| plugin 在自身根目录域为 0 | `kb-init.cjs:71-79` 只找 `plugins/<子目录>`；实测在 `plugins/harness/` 跑 `--dry-run` 得 `"domains": []` | 先判 cwd 有 `plugin.json` / `.claude-plugin`+`agents/` 则 `source_root="."` |
+| 域为 0 仍报「完成」 | 实测退出码 0、打印「创建 11」 | R6 修正：0 域 → `warnings` 字段 + stderr 提示 `--project-type`，**不阻断**（空项目/空库是合法场景） |
+| backend / library 模板是假象 | `selectTemplates` 声明 8 个，实测只落 6 个 | 补 `templates/backend`、`templates/library` 两套（各 2-3 个空模板）；运行时再加一道「声明的模板文件缺失 → warning」检查，让假象不可能再静默 |
+| `--force` 冲掉 AI 内容 | `kb-init.cjs:370` 整文件重写 `conventions.md` | 对 AI 协作文档（overview / stack / conventions）改为**块级合并**：`--force` 也只重写脚本块，CUSTOM 区任何情况下不冲掉 |
+| overview 缺「技术栈 / 域地图」 | 模板无此章节，但 `SKILL.md:81` 与 `kb-query` L1 都要求 | R7 修正：顶层 `overview.md` 由脚本生成骨架（见 3.4）；域级 `common/overview.template.md` 保持域级用途不动 |
 
-### 3.4 新增收尾自检
+### 3.4 新增：脚本直接生成三个骨架 + 收尾自检
 
-校验五件套：`.profile.yaml` / `overview.md` / `meta.yaml` / `common/stack.md` / `common/conventions.md`。
-缺件输出 `missing[]` 并以非零退出。
+R1/R7 修正后，kb-init 的产物从「目录 + 空 README」升级为「可直接消费的骨架」：
 
-> 原因：kb-init 从不生成 `overview.md` 与 `meta.yaml`（交由 AI Step 3/5）。AI 跳过就得到空壳，
+| 文件 | 生成方式 | 脚本块（重跑时重写） | AI/人工维护区 |
+|------|---------|---------------------|--------------|
+| `overview.md`（顶层） | 脚本生成骨架 | `DOMAINS` 块 = 域地图表，域列按真实目录产出，**重跑时沿用旧表的关键词列** | `CUSTOM` 块 = 项目定位、关键设计决策；关键词列留给 AI 填 |
+| `common/stack.md` | 脚本生成骨架 | `SUMMARY` 块 = 技术栈事实 | `CUSTOM` 块 = 选型原因 / 不可动约束 / 升级注意 |
+| `common/conventions.md` | 脚本生成骨架 | `SUMMARY` 块 = 可机读规则；`SOURCES` 块 = 规范来源表 | `CUSTOM` 块 = 归纳规范（旧版文件的 CUSTOM 内容迁移保留） |
+| `meta.yaml` | 脚本生成骨架（仅不存在时） | —（entry_files 属 AI，不覆盖） | `entry_files[]` / `description` 由 AI 填，格式须兼容 `kb-update.cjs` / `gen-docs.cjs` 的行级正则解析 |
+
+**收尾自检（R1 修正）**：脚本只校验**自己负责落盘**的产物（`.profile.yaml` / `overview.md` / `meta.yaml` 骨架 / `common/stack.md` / `common/conventions.md` / 模板），缺件 = 写入失败，非零退出并输出 `missing[]`。
+不对「AI 之后填了什么」做事前校验 —— 那是消费侧（kb-profile / kb-update）的事后审计职责：找不到 SUMMARY 块时如实回报「知识库未初始化或不完整」。
+
+> 原因：kb-init v2 把 `overview.md` 与 `meta.yaml` 完全交给 AI（Step 3/5），AI 跳过就得到空壳，
 > 而下游只报「meta.yaml 不存在，请先运行 kb-init」，会被误读为「从未初始化」。
 
 ---
@@ -162,20 +196,19 @@
 每个 Agent 每个 Story 都重新发现一次，正是最贵的冗余。agent `.md` 是静态文件，无法随项目变化，
 因此**唯一可行落点是 agentPrompt**。
 
-### 4.2 新增 `scripts/lib/kb-profile.js`（约 70 行，零依赖）
+### 4.2 新增 `scripts/lib/kb-profile.js`（约 90 行，零依赖）
 
-职责刻意收窄：
+R5 修正后职责：
 
-1. 定位 KB root（前端带端层 / 其它扁平）
-2. 正则抠 `stack.md` 与 `conventions.md` 的 `SUMMARY` 块
-3. 返回字符串数组；找不到 KB 或无 SUMMARY → `null`
+1. **`resolveKbRoot(repoRoot, markers)`** —— KB root 定位共享函数（扁平优先，再扫一层端层目录，按 marker 文件命中判定）。**`context-refresh.js:459` 的 evidenceKbRefresh 改为调用它**，消除 scripts/ 内部的第二份实现，kb-profile 不是第三份而是收敛点。
+2. 遍历 `repos.json` 的每个仓，逐仓正则抠 `stack.md` 与 `conventions.md` 的 `SUMMARY` 块 —— **多仓按「各仓读各自知识库」实现**（各仓技术栈与规范本就不同）。
+3. `buildProfileSection(storyId, phase)` 返回注入行数组；未初始化知识库的仓静默跳过 —— 不能被卡流程。
 
 **不做扫描**（扫描只属于 kb-init），避免形成第二份探测实现。
-调用方拿到 `null` 时静默跳过 —— 未初始化知识库的项目不能被卡流程。
 
-> **已知的有限重复**：KB root 定位逻辑在 `kb-update.cjs`、`gen-docs.cjs` 里已各有一份。
-> 它们必须自包含（Skill 要能单独复制到别的项目），不能 require 插件 `lib/`，这份重复无法消除。
-> 边界：skill 侧「扫描 + 判定」，lib 侧「只读摘要」。
+> **仍存在的重复（如实声明）**：KB root 定位在 `kb-update.cjs`、`gen-docs.cjs` 里各有一份。
+> 它们是 Skill 自包含脚本（要能单独复制到别的项目），不能 require 插件 `lib/`，这份重复无法消除。
+> 边界：skill 侧「扫描 + 判定」，lib 侧「只读摘要」，context-refresh 与 kb-profile 共享 lib 侧这一份。
 
 ### 4.3 改 `prompt-builder.js`（`buildAgentPrompt` 的 promptLines 数组，约 25 行）
 
@@ -203,14 +236,18 @@ L3 模式表加一行「E-技术栈/规范问答」→ 加载 `common/stack.md` 
 
 ## 五、第三段：更新信息
 
-技术栈与规范**变得慢但影响面最大**，靠「记得手动改」必然失效。做法是把漂移做成可检测事实。
+技术栈与规范**变得慢但影响面最大**，靠「记得手动改」必然失效。R2 修正后不做「指纹 + meta.yaml」
+（kb-update 从不写 meta.yaml，kb-init 也不生成它，指纹无处可放也无人维护），改为
+**`kb-init.cjs --refresh-profile` 子命令**：
 
-1. `kb-init` 在 `meta.yaml` 写 `profile_sources`：每个来源文件的 sha1 短指纹 + 时间戳。
-2. `kb-update.cjs` 每次运行重算指纹，输出 `profileDrift: { changed: [], added: [], removed: [] }`。
-3. `kb-update/SKILL.md` Step 2 增加分支：`profileDrift` 非空 → **重抽 SUMMARY 块**
-   （复用脚本能力，AI 只重写解释段），并把「技术栈变更」写进 `log.md`。
-4. `start/references/phases/phase-4.md` 的「要点」表加一行：
-   技术栈漂移时不得只更新业务域文档。
+1. 重跑 `discoverTechStack()` 与规则抽取（扫描逻辑**只在 kb-init 一处**，kb-update 不复制），
+   对 `stack.md` / `conventions.md` 执行块级合并：重写 SUMMARY / SOURCES 块，CUSTOM 区原样保留。
+2. 按行级 diff 回报漂移：`{ changed: [{ file, removed: [], added: [] }], unchanged: [...] }`。
+   —— 旧 SUMMARY 本身就是基线，不需要第二份指纹记录。
+3. `kb-update/SKILL.md` Step 1 之后增加一步：先跑 `node "<skill_dir>/../kb-init/kb-init.cjs" --refresh-profile`，
+   输出漂移则把技术栈变更写进 `log.md`，并让 AI 重写解释段（SUMMARY 已由脚本刷新）。
+4. `start/references/phases/phase-4.md` 的「要点」表加一行：技术栈漂移时不得只更新业务域文档。
+5. KB 未初始化时该子命令退出码 1 并如实回报 —— 这正是 phase-4.md 要求「如实告知用户的前置缺失」的信号。
 
 这样每个 Story 收尾自动对齐一次，无需用户额外操作。
 
@@ -225,7 +262,7 @@ L3 模式表加一行「E-技术栈/规范问答」→ 加载 `common/stack.md` 
 | 1 任务规划 | task-planner | 同上 | — |
 | **2 开发** | frontend-developer | **stack + conventions 摘要** | 代码 |
 | **3 审查** | code-reviewer | **同一份摘要** | code-review.json |
-| 4 知识库更新 | release-assistant | `profileDrift` | 摘要块 + 业务域文档 |
+| 4 知识库更新 | release-assistant | `--refresh-profile` 漂移回报 | 摘要块 + 业务域文档 |
 | 5 提交 | release-assistant | — | git-submit.json |
 
 **「开发与审查拿到同一份规范」是这条链路的核心收益** —— 现在审查 Agent 完全不知道项目编码风格，
@@ -237,19 +274,13 @@ L3 模式表加一行「E-技术栈/规范问答」→ 加载 `common/stack.md` 
 
 ### P0 —— 不做则链路仍断
 
-1. **`overview.template.md` 补「域地图」章节**。`kb-query` L1 明确要求读它，模板里没有，
-   全靠 AI 自创格式，L1 检索不稳定。
-2. **`meta.yaml` 由脚本生成骨架**（domains + `git.hash` + 空 `entry_files`），AI 只补真实路径。
-   现在完全手写，而 `kb-update.cjs:205` 与 `gen-docs.cjs:79-93` 都用正则解析 YAML，
-   缩进一歪整条增量链路失配。
-3. **补齐 `conventions.md` 的消费方**。当前全仓只有 kb-init 自己引用它，
-   kb-query 0 处、prompt-builder 0 处、gen-project-docs 文档类型表也不含它 ——
-   **不接通就是纯装饰**。
+1. **`overview.md` 顶层域地图**（R7 修正后已并入 3.4：顶层骨架由脚本生成，`DOMAINS` 块的域列按真实目录产出，关键词列留给 AI）。`kb-query` L1 明确要求读它，此前全靠 AI 自创格式，L1 检索不稳定。
+2. **`meta.yaml` 骨架由脚本生成**（已并入 3.4）：domains + `git.hash` + 空 `entry_files`，AI 只补真实路径。此前完全手写，而 `kb-update.cjs:205` 与 `gen-docs.cjs:79-93` 都用正则解析 YAML，缩进一歪整条增量链路失配。
+3. **补齐 `conventions.md` 的消费方**（即 4.3 的 prompt 注入 + 4.4 的 kb-query 模式 E）。当前全仓只有 kb-init 自己引用它，kb-query 0 处、prompt-builder 0 处、gen-project-docs 文档类型表也不含它 —— **不接通就是纯装饰**。
 
 ### P1
 
-4. **多仓支持**：Story 有 `repos.json` 时，`stack.md` 按 `## <repo>` 分节
-   （主仓一份 + 其余仓各一份）。否则跨仓 Story 拿到的是主仓技术栈。
+4. **多仓支持**（R5 修正后已并入 4.2：`kb-profile` 遍历 `repos.json`，各仓读各自知识库的 stack/conventions）。原设计「stack.md 按 `## <repo>` 分节」已废弃 —— 各仓技术栈不同，混在一份文件里既会过期也分不清归属。
 5. **`kb-init` 收尾自检非零退出**（见 3.4）。
 6. **`--force` 保留 CUSTOM 区**（见 3.3）。
 7. **规范来源补 monorepo / CI / commitlint**（见 3.2）—— 成本低，覆盖「团队实际执行的规则」。
@@ -268,7 +299,7 @@ L3 模式表加一行「E-技术栈/规范问答」→ 加载 `common/stack.md` 
 
 - 不改主 Agent ↔ 子 Agent 的 spawn 约定：新增内容只是 `agentPrompt` 里的一段文本，
   不落盘传路径、不改 dispatch 输出契约。
-- 不引入运行时依赖，不新增 JSON Schema（`profile_sources` 走 kb-update 现成的行级正则解析）。
+- 不引入运行时依赖，不新增 JSON Schema（R2 修正后漂移检测基于旧 SUMMARY 的行级 diff，无新存储字段）。
 - 不做 `async` 化 / 并发改造。
 - 不为省 token 改动已有上下文注入（lessons / 契约 / Figma 保持原样）。
 
@@ -278,34 +309,43 @@ L3 模式表加一行「E-技术栈/规范问答」→ 加载 `common/stack.md` 
 
 | 文件 | 性质 | 量 |
 |------|------|-----|
-| `skills/kb-init/kb-init.cjs` | 新增 3 函数 + 修 4 处 | +180 / -40 |
-| `skills/kb-init/templates/common/stack.template.md` | 新建 | +25 |
-| `skills/kb-init/templates/common/overview.template.md` | 补两节 | +20 |
+| `skills/kb-init/kb-init.cjs` | 新增 discoverTechStack / 规则抽取 / 块级合并 / --refresh-profile + 修 4 处缺陷 | +400 / -60（v3 重写） |
+| `skills/kb-init/templates/common/conventions.template.md` | 对齐双层结构（骨架说明） | +15 |
 | `skills/kb-init/templates/{backend,library}/` | 补齐 2 套 | +6 文件 |
-| `scripts/lib/kb-profile.js` | 新建 | ~70 |
+| `scripts/lib/kb-profile.js` | 新建（含 resolveKbRoot 共享函数） | ~90 |
+| `scripts/services/context-refresh.js` | evidenceKbRefresh 改用共享 resolveKbRoot（行为不变的纯收敛） | -15 |
 | `scripts/services/prompt-builder.js` | 加一段注入 | +30 |
 | `skills/kb-query/SKILL.md` | 加模式 E | +5 |
-| `skills/kb-update/{SKILL.md,kb-update.cjs}` | 漂移检测 | +60 |
-| `scripts/__tests__/kb-profile.test.js` | 新建（临时目录 / 摘要抠取 / 缺 KB 返回 null） | ~80 |
+| `skills/kb-update/SKILL.md` | Step 1 后加 refresh-profile 调用与漂移处理 | +20 |
+| `skills/kb-init/SKILL.md` | v3 流程全面更新（骨架生成 / 块级合并 / Step 3/5 职责重划） | +60 / -30 |
+| `start/references/phases/phase-4.md` | 要点表加一行 | +2 |
+| `scripts/__tests__/kb-profile.test.js` | 新建（摘要抠取 / 多仓 / Phase 分级注入 / 缺 KB 静默） | ~100 |
+
+> 修正说明：原表中的 `stack.template.md` 已删除 —— `stack.md` 由脚本直接生成完整骨架，不存在「模板填充」环节，建模板文件只会制造一个无人读取的副本。
 
 ---
 
 ## 十、实施建议：分两批
 
-**第一批（链路可见效果）**
-生成 + 消费：`discoverTechStack` → `stack.md` / `conventions.md` 双层 → `kb-profile.js` → prompt 注入 Phase 2/3。
+**第一批（生成 + 消费，链路可见效果）**
+`discoverTechStack` + 规则抽取 → 三个骨架文档（overview / stack / conventions）与 meta.yaml 骨架生成
+→ 块级合并与 `--force` 安全化 → `kb-profile.js`（含 resolveKbRoot 收敛 context-refresh）
+→ prompt 注入 Phase 2/3 → 模板补齐与 plugin 自根修复。
 
 **第二批（自愈与补漏）**
-更新 + 补充项：`profileDrift` 检测 → 域地图模板 → meta 骨架生成 → 模板假象修复 → kb-query 模式 E。
+`--refresh-profile` + kb-update 调用与漂移回报 → kb-query 模式 E → phase-4 / SKILL / agent 文案对齐
+→ 测试补全（`kb-profile.test.js`）。
 
 每批结束跑 `npm test`（沙箱需在 require 前设 `CODEBUDDY_PROJECT_DIR` 与 `CLAUDE_PROJECT_DIR`），
 `npm run lint` 保持零新增告警。功能变更后按仓库规范 `npm run version:bump -- <版本>` 升版本（8 处声明一次对齐）。
 
 ---
 
-## 十一、待拍板
+## 十一、已裁决事项（原「待拍板」，2026-11-30 评审时拍板）
 
-1. `stack.md` 独立成文件（本文推荐），还是并入 `overview.md`？独立便于 L3 高频检索，代价是多一个文件。
-2. 编码规范里「个人/团队偏好」类（如工作区规则里的中文全名、冲突不解决）是否也沉淀进
-   `conventions.md`？这类规则跨项目通用，进项目知识库会与全局 `~/.codebuddy/rules` 重复。
-3. 第一批是否包含后端/库模板补齐（会多 6 个文件，但不做则 `selectTemplates` 继续报假模板）。
+1. **`stack.md` 独立成文件** —— 便于 L3 高频检索；overview 只放链接不复制内容。
+2. **全局个人/团队规则不沉淀进项目 conventions** —— 宿主已通过全局 CODEBUDDY / rules 自动注入，
+   再写进项目知识库即第二信源。kb-init 仍在「规范来源」里列出全局来源（如实陈述），但 SKILL 明确
+   「scope=global 的来源不归纳」。跨项目通用规则留在全局层。
+3. **补齐 backend / library 模板** —— 与 `selectTemplates` / gen-project-docs 类型表三处声明保持一致，
+   让宣称为真；另加运行时缺失 warning 防复发。
