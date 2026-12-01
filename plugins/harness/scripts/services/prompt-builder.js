@@ -69,6 +69,7 @@ const { readStoryInfo } = require('../lib/story-info')
 const contextRefresh = require('./context-refresh')
 const experience = require('./experience')
 const schemaInjector = require('./schema-injector')
+const { buildProjectProfileSection } = require('../lib/kb-profile')
 
 /**
  * 把 Windows 反斜杠路径转为正斜杠形式（仅用于**注入 prompt / 输出给人与 LLM 看**的路径）
@@ -631,6 +632,14 @@ function buildFixLoopSpawnPrompt (opts) {
   const { storyId, round, maxRounds, issues, affectedFiles } = opts
   const fixRequestPath = toPosix(path.join(PLANS_DIR, storyId, 'fix-request.json'))
 
+  // m-08: 修复回路注入项目技术栈与编码规范段 —— Phase 3 审查按这份规范挑出的问题，
+  // 回到 Phase 2 修复时修复者必须看到**同一份规范**（Phase 2 口径，整段预算 ≤800），
+  // 否则「按规范挑刺」与「凭通用经验修」用的是两套标准。未初始化知识库时静默跳过。
+  const profileLines = buildProjectProfileSection(storyId, 2)
+  const profileSection = profileLines.length > 0
+    ? ['## 项目技术栈与编码规范（知识库摘要）', '', ...profileLines, ''].join('\n')
+    : ''
+
   const issueList = issues.map(i =>
     `\n**${i.id}** [${i.severity}]${i.file ? ` \`${i.file}${i.line ? ':' + i.line : ''}\`` : ''}\n` +
     `- 问题: ${i.description}\n` +
@@ -650,6 +659,7 @@ function buildFixLoopSpawnPrompt (opts) {
       ? affectedFiles.map(f => `- \`${f}\``).join('\n')
       : '- 未明确（从 fix-request.json 获取）',
     '',
+    profileSection,
     '### 约束',
     '- ⛔ 仅修复以上列出的文件，禁止修改其他文件',
     '- ⛔ 禁止顺手重构不相关的代码',
@@ -869,6 +879,16 @@ function buildAgentPrompt (opts) {
       oqReworkNote
     : ''
 
+  // 项目技术栈与编码规范（知识库摘要）: Phase 0/1 只给路径行，Phase 2/3 注入 SUMMARY 全文
+  // （≤ 800 字硬截断，见 lib/kb-profile.js）。核心收益: 开发（Phase 2）与审查（Phase 3）
+  // 拿同一份规范，审查不再只能凭通用经验挑刺。
+  // 增量修复（scope=incremental）在 Phase 2/3 仍注入 —— 修复与复审同样需要规范。
+  // 未初始化知识库时返回空数组，静默跳过不卡流程。
+  const profileLines = buildProjectProfileSection(storyId, targetPhase)
+  const profileSection = profileLines.length > 0
+    ? ['## 项目技术栈与编码规范（知识库摘要）', '', ...profileLines, ''].join('\n')
+    : ''
+
   const promptLines = [
     `## Story: ${storyId} | Phase: ${targetPhase} (${getPhaseName(targetPhase)})`,
     '',
@@ -941,6 +961,7 @@ function buildAgentPrompt (opts) {
       ? `## Bug 回写说明（fixbugs）\n验收通过后需回写 TAPD。读取缺陷清单 \`${toPosix(path.join(PLANS_DIR, storyId, ARTIFACT.BUG_LIST))}\` 确定要回写的 Bug。\n**只关注 \`category=frontend\` 的条目** —— backend / collab 已在 Phase 0 写过评论转交，此处不重复。\n对每个 frontend 条目按验收结果回写（评论正文由 tapd-writeback.js 生成，勿自行措辞）：验收通过写 fixed 评论并置 \`in_progress\`，fix-loop 用尽转人工写 manual 评论且不改状态。\n`
       : '',
     repoSearchEntries.length > 0 ? repoSearchEntries.join('\n') : '',
+    profileSection,
     '## 约束',
     ...AGENT_CONSTRAINTS.map(c => `- ${c}`),
     '',

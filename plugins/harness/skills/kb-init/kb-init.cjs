@@ -1,33 +1,155 @@
 #!/usr/bin/env node
 /**
- * kb-init.cjs — 知识库目录骨架初始化脚本（v2：项目画像 + 动态域扫描）
+ * kb-init.cjs — 知识库初始化脚本（v3：技术栈事实抽取 + 规范规则抽取 + 骨架直生成 + 块级合并）
  *
- * 自包含于 kb-init Skill 目录中，可从任意项目调用。
- * "脚本负责执行" — 创建目录、复制模板等确定性操作。
+ * 自包含于 kb-init Skill 目录中，可从任意项目调用（仅依赖 node 内建模块，零运行时依赖）。
  *
- * v2 改动：消除硬编码客服业务域，改为「项目画像 + 自动扫描」：
- *   1. 推断项目画像（project_type / source_root / domain_axis）
- *   2. 按 project_type 用通用启发式扫描真实域
- *   3. 文档模板按 project_type 选择（前端/插件/后端/库）
+ * 核心设计「脚本抽事实，AI 写解释」：
+ *   - SUMMARY / SOURCES / DOMAINS 块由脚本单写（同一项目重复运行结果一致，可复现）；
+ *   - CUSTOM 区归 AI / 人工维护：重跑与 --force 都只重写脚本块，CUSTOM 任何情况下不冲掉；
+ *   - SUMMARY 只放脚本事实（版本 range 原样、命令原文、配置值），判断性内容一律归 CUSTOM 区。
  *
- * 用法: node "<skill_dir>/kb-init.cjs" [--force] [--project-type <type>]
+ * v3 变更（相对 v2）：
+ *   1. plugin 自根修复：cwd 自身有 plugin.json 或（.claude-plugin + agents/）时 source_root="."
+ *      （v2 在插件根目录自身运行会误判 domains 为空）
+ *   2. 新增 discoverTechStack()：纯 fs 抽取技术栈事实（语言/运行时、框架、包管理器、
+ *      工具链、关键命令原文、路径别名），落盘 common/stack.md 的 SUMMARY 块
+ *   3. discoverConventionSources() 升级为 { sources, rules }：
+ *      补 tsconfig/biome/oxlint/monorepo/CI/commitlint/非 JS 栈等来源，每条来源带 scope；
+ *      只解析 JSON/INI 等可确定性解析的格式；JS 形式配置只记录「共享基座 + 显式关闭规则」
+ *      （R4）；抽不到写「未能静态解析」，禁止写「未配置」；scope=global 的来源只列出、
+ *      不抽规则（全局规则由宿主自动注入，写进项目知识库会形成第二信源）
+ *   4. 脚本直接生成 overview.md / common/stack.md / common/conventions.md / meta.yaml 骨架
+ *      （R1/R7：AI 只补关键词列、CUSTOM 区与 entry_files/description，不再是空壳）
+ *   5. 0 域不阻断（R6）：warnings + stderr 提示 --project-type，退出码 0
+ *   6. selectTemplates 声明的每个模板做存在性检查，缺失 → warning（防「假模板」复发）
+ *   7. 收尾自检（R1）：脚本自身负责落盘的产物缺失 → 非零退出 + JSON missing[]
+ *   8. --refresh-profile 子命令：重抽技术栈与规则做块级合并，按行级 diff 输出 JSON 漂移回报
+ *
+ * 用法:
+ *   node kb-init.cjs [--dry-run] [--force] [--project-type <frontend|backend|plugin|library>]
+ *   node kb-init.cjs --refresh-profile
+ *     （--refresh-profile 的 stdout 仅输出最终 JSON，人类可读日志走 stderr：
+ *        成功 → { changed: [{ file, removed, added }], unchanged: [file] }
+ *        缺 .profile.yaml → 同上 + warnings[]（按 meta.yaml 判定并照常刷新）
+ *        写入失败 → 同上 + errors[]，退出码 1
+ *        未初始化 → { error: "..." }，退出码 1；
+ *      退出码统一用 process.exitCode，不 process.exit —— 管道下 exit 会截断 stdout JSON）
  */
 
 const fs = require('fs')
 const path = require('path')
+const { execSync } = require('child_process')
 
 // Skill 捆绑目录
 const SKILL_DIR = __dirname
-// v2：模板分套存放（common + 各 project_type）
+// v2 起：模板分套存放（common + 各 project_type）
 const TMPL_COMMON = path.join(SKILL_DIR, 'templates', 'common')
 const TMPL_BY_TYPE = path.join(SKILL_DIR, 'templates')
 // 目标项目（调用时的 cwd）
 const PROJECT_ROOT = process.cwd()
-// 知识库根：前端项目带端层 frontend/（参照真实多端项目标杆 .docs/llm-knowledge/frontend/），
-// 其它项目类型无端层。最终 KB_ROOT 在主逻辑里按 projectType 赋值。
+// 知识库根：前端项目带端层 frontend/（参照真实多端项目标杆），其它项目类型无端层
 const LLM_KB_BASE = path.join(PROJECT_ROOT, '.docs', 'llm-knowledge')
-let KB_ROOT = LLM_KB_BASE
-let PROFILE_PATH = path.join(KB_ROOT, '.profile.yaml')
+
+// 统一区块标记（消费侧 kb-profile / kb-query 按 SUMMARY 标记正则抠摘要，文案不可更改）
+const MARK_SUMMARY = ['<!-- SUMMARY:START -->', '<!-- SUMMARY:END -->']
+const MARK_SOURCES = ['<!-- SOURCES:START -->', '<!-- SOURCES:END -->']
+const MARK_DOMAINS = ['<!-- DOMAINS:START -->', '<!-- DOMAINS:END -->']
+const MARK_CUSTOM = ['<!-- CUSTOM:START -->', '<!-- CUSTOM:END -->']
+
+// ─── 基础工具 ──────────────────────────────────────────────────
+
+/**
+ * 路径统一前向斜杠（Windows 的 \ 在 YAML/Markdown 里有转义歧义）
+ * @param {string} p - 任意路径
+ * @returns {string} 前向斜杠路径
+ */
+function toSlash (p) {
+  return p.replace(/\\/g, '/')
+}
+
+/**
+ * 读取 JSON 文件，失败返回 null
+ * @param {string} p - 文件路径
+ * @returns {Object|null}
+ */
+function readJson (p) {
+  try {
+    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf-8'))
+  } catch (e) { /* 解析失败按不存在处理 */ }
+  return null
+}
+
+/**
+ * 剥除「行首注释」与「独占行的块注释」（new-02：JS 配置扫描与 JSON 宽松解析共用）
+ *
+ * 为什么只删行首 / 独占行形态：全局删 // 会打挂含 // 的字符串字面量
+ * （如 .prettierrc 的 `"$schema": "https://json.schemastore.org/prettierrc"`）。
+ * 同时解决 new-02：被注释掉的 `// rules: { 'x': 'off' }` 若不先剥掉，
+ * 会被后续的显式关闭抽取当成生效规则（假事实）。
+ * @param {string} text - 原文
+ * @returns {string} 剥注释后的文本
+ */
+function stripLineComments (text) {
+  return text
+    // 行首注释（前面只允许空白）—— 不会命中字符串内部的 //
+    .replace(/^[ \t]*\/\/[^\n]*/gm, '')
+    // 独占行的块注释（整行只有 /* ... */）—— 不命中字符串内的跨行内容
+    .replace(/^[ \t]*\/\*[\s\S]*?\*\/[ \t]*$/gm, '')
+}
+
+/**
+ * 读取「容忍注释与尾逗号」的 JSON（tsconfig / biome 等带注释配置）
+ *
+ * 只剥 UTF-8 BOM、行级注释（见 stripLineComments）、尾逗号 —— **不得全局删 //**：
+ * 全局替换会打挂含 // 的字符串字面量，整份降级成「未能静态解析」。
+ * 行尾注释（值后同一行的 //）不做处理，交给 JSON.parse 失败时降级。
+ * @param {string} p - 文件路径
+ * @returns {Object|null}
+ */
+function readJsonLoose (p) {
+  try {
+    if (!fs.existsSync(p)) return null
+    let text = fs.readFileSync(p, 'utf-8')
+    // 剥 UTF-8 BOM（Windows 编辑器常加，会导致 JSON.parse 直接失败）
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
+    text = stripLineComments(text)
+      // 尾逗号
+      .replace(/,\s*([}\]])/g, '$1')
+    return JSON.parse(text)
+  } catch (e) { return null }
+}
+
+/**
+ * 安全读文本文件，失败返回 null
+ * @param {string} p - 文件路径
+ * @returns {string|null}
+ */
+function safeRead (p) {
+  try {
+    if (fs.existsSync(p)) return fs.readFileSync(p, 'utf-8')
+  } catch (e) { /* 读取失败由调用方降级 */ }
+  return null
+}
+
+/**
+ * 取当前 HEAD（取不到返回空串，meta.yaml 里 hash 留空）
+ * @returns {string} 40 位 commit hash 或 ''
+ */
+function gitHead () {
+  try {
+    return execSync('git rev-parse HEAD', { cwd: PROJECT_ROOT, encoding: 'utf-8', timeout: 5000 }).trim()
+  } catch (e) { return '' }
+}
+
+/**
+ * Markdown 表格单元转义（命令里可能含 |，会破坏表格）
+ * @param {string} s - 原文
+ * @returns {string} 转义后单元格
+ */
+function escapeCell (s) {
+  return String(s).replace(/\|/g, '\\|')
+}
 
 // ─── 项目画像 ──────────────────────────────────────────────────
 
@@ -61,6 +183,18 @@ function inferProjectType () {
 }
 
 /**
+ * 判断 cwd 自身是否就是插件根（plugin 自根修复）
+ * 判据：cwd 有 plugin.json，或同时有 .claude-plugin/ 与 agents/
+ * （只有 .claude-plugin 而无 agents/ 的市场仓根不成立，仍按 plugins/<子目录> 下探）
+ * @returns {boolean}
+ */
+function isPluginSelfRoot () {
+  return fs.existsSync(path.join(PROJECT_ROOT, 'plugin.json')) ||
+    (fs.existsSync(path.join(PROJECT_ROOT, '.claude-plugin')) &&
+      fs.existsSync(path.join(PROJECT_ROOT, 'agents')))
+}
+
+/**
  * 推断源码根目录
  * @param {string} projectType - 项目类型
  * @returns {string} 相对 PROJECT_ROOT 的源码根（统一前向斜杠，避免 YAML 转义问题）
@@ -69,6 +203,8 @@ function inferSourceRoot (projectType) {
   let result
   switch (projectType) {
     case 'plugin': {
+      // 自根修复：cwd 自身就是插件根（v2 在插件根目录运行会误判 domains 为空）
+      if (isPluginSelfRoot()) { result = '.'; break }
       // 插件：找 plugins/ 下的第一个子目录，或 .claude-plugin 所在目录
       const pluginsDir = path.join(PROJECT_ROOT, 'plugins')
       if (fs.existsSync(pluginsDir)) {
@@ -88,19 +224,7 @@ function inferSourceRoot (projectType) {
       break
   }
   // 统一前向斜杠（Windows path.join 会产生 \，YAML 里 \ 是转义符）
-  return result.replace(/\\/g, '/')
-}
-
-/**
- * 读取 JSON 文件，失败返回 null
- * @param {string} p - 文件路径
- * @returns {Object|null}
- */
-function readJson (p) {
-  try {
-    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf-8'))
-  } catch (e) { /* ignore */ }
-  return null
+  return toSlash(result)
 }
 
 // ─── 域扫描 ──────────────────────────────────────────────────
@@ -184,10 +308,10 @@ function discoverDomains (projectType, sourceRoot) {
 }
 
 /**
- * 按项目类型返回文档模板集（替代固定 8 类）
- * 5 类通用切面 + 项目类型特有切面
+ * 按项目类型返回文档模板集（5 类通用切面 + 项目类型特有切面）
+ * 运行时会对每个声明模板做文件存在性检查（缺失 → warning），保证宣称为真
  * @param {string} projectType - 项目类型
- * @returns {string[]} 模板文件名列表
+ * @returns {string[]} 模板名列表（不含 .template.md 后缀）
  */
 function selectTemplates (projectType) {
   // 通用切面：所有项目类型共有
@@ -204,242 +328,1336 @@ function selectTemplates (projectType) {
   return [...common, ...(specific[projectType] || [])]
 }
 
+// ─── 技术栈事实抽取（纯 fs，零依赖，可复现） ──────────────────────
+
+/** 已知框架/状态/UI 依赖名（命中 package.json deps 时进 SUMMARY，版本 range 原样保留） */
+const KNOWN_FRAMEWORKS = [
+  'vue', 'react', 'next', 'nuxt', '@nestjs/core', 'express', 'koa', '@angular/core',
+  'svelte', 'electron', 'vue-router', 'react-router', 'react-router-dom', 'pinia',
+  'vuex', '@reduxjs/toolkit', 'redux', 'element-plus', 'element-ui', 'antd',
+  'ant-design-vue', 'naive-ui', 'echarts', 'axios'
+]
+
+/** 已知构建/测试/样式工具依赖名 */
+const KNOWN_TOOLS = [
+  'vite', 'webpack', 'rollup', 'esbuild', 'typescript', 'vitest', 'jest', 'mocha',
+  'cypress', 'playwright', 'eslint', 'prettier', 'stylelint', 'biome', 'oxlint',
+  'sass', 'less', 'tailwindcss', 'postcss', 'autoprefixer'
+]
+
+/** 已知构建/测试配置文件（存在性即事实） */
+const KNOWN_CONFIG_FILES = [
+  'vite.config.js', 'vite.config.ts', 'vite.config.mjs', 'webpack.config.js',
+  'vitest.config.js', 'vitest.config.ts', 'jest.config.js', 'jest.config.cjs',
+  'tailwind.config.js', 'tailwind.config.ts'
+]
+
 /**
- * 扫描项目中的编码规范来源文件
- * 规范来源可能藏在多个位置：.editorconfig、.eslintrc*、.prettierrc*、
- * CODEBUDDY.md（项目根 + 全局）、rules/*.md、package.json 的 lint 字段等。
- * 本函数只做「扫描 + 列清单」（确定性操作），真正的「总结规范」由 AI 完成。
- * @returns {Array<{path: string, type: string}>} 规范来源文件清单
+ * 合并 package.json 的 dependencies 与 devDependencies
+ * @param {Object|null} pkg - package.json 对象
+ * @returns {Object} 名 → 版本 range 的映射
+ */
+function listPkgDeps (pkg) {
+  if (!pkg) return {}
+  return { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }
+}
+
+/**
+ * 从 tsconfig / jsconfig 的 compilerOptions.paths 静态读取路径别名
+ * @param {string} p - tsconfig.json / jsconfig.json 路径
+ * @returns {string[]} 形如 "@ -> src (tsconfig.json)" 的别名事实行
+ */
+function extractAliasFromTsconfig (p) {
+  const cfg = readJsonLoose(p)
+  if (!cfg || !cfg.compilerOptions || !cfg.compilerOptions.paths) return []
+  const out = []
+  for (const [k, v] of Object.entries(cfg.compilerOptions.paths)) {
+    const target = Array.isArray(v) ? v[0] : v
+    if (typeof target !== 'string') continue
+    // 通配星号与紧邻的尾斜杠一并去掉，渲染成方案 2.1 示例的「@ -> src」形态
+    // （`"@/*": ["src/*"]` 只去掉 * 会得到「@/ -> src/」，可读性差且与示例不符）
+    const from = k.replace(/\/?\*$/, '')
+    const to = target.replace(/\/?\*$/, '').replace(/\/$/, '')
+    out.push(`${from} -> ${to} (${path.basename(p)})`)
+  }
+  return out
+}
+
+/**
+ * 从 vite.config.* 静态读取路径别名（读不到就不写，不猜）
+ * 支持 `{ '@': path.resolve(__dirname, 'src') }` 与 `{ find: '@', replacement: ... }` 两种写法
+ * @returns {string[]} 形如 "@ -> src (vite.config.js)" 的别名事实行
+ */
+function extractAliasFromViteConfig () {
+  const out = []
+  for (const name of ['vite.config.js', 'vite.config.ts', 'vite.config.mjs']) {
+    const p = path.join(PROJECT_ROOT, name)
+    const text = safeRead(p)
+    if (text == null) continue
+    // 只在 alias 块内做匹配，避免误伤配置其它部分的同形对象
+    const blockMatch = text.match(/alias\s*:\s*[[{]([\s\S]*?)\n\s*[}\]]/)
+    const block = blockMatch ? blockMatch[1] : ''
+    if (!block) continue
+    // 对象式: '@': path.resolve(__dirname, 'src') / '@': './src'
+    const objRe = /['"]([\w$@/-]+)['"]\s*:\s*(?:path\.resolve\(\s*[^,()]+,\s*)?['"]([^'"]+)['"]/g
+    let m
+    while ((m = objRe.exec(block)) !== null) out.push(`${m[1]} -> ${m[2]} (${name})`)
+    // 数组式: { find: '@', replacement: path.resolve(__dirname, 'src') }
+    const findRe = /find\s*:\s*['"]([^'"]+)['"][\s\S]{0,120}?replacement\s*:\s*(?:path\.resolve\(\s*[^,()]+,\s*)?['"]([^'"]+)['"]/g
+    while ((m = findRe.exec(block)) !== null) out.push(`${m[1]} -> ${m[2]} (${name})`)
+  }
+  return out
+}
+
+/**
+ * 抽取项目技术栈事实（R3：只放脚本事实，禁止判断性内容）
+ * 取值来源：engines / .nvmrc / tsconfig.target / pyproject.requires-python / go.mod、
+ * package.json deps、锁文件优先级（pnpm > yarn > npm > go.sum > poetry）、
+ * 依赖名 + 配置文件存在性、scripts 中 dev/build/lint/test 的原文、tsconfig/vite 静态别名
+ * @returns {{runtime: string[], frameworks: string[], packageManager: string,
+ *   tools: string[], commands: string[], aliases: string[]}} 技术栈事实
+ */
+function discoverTechStack () {
+  const pkg = readJson(path.join(PROJECT_ROOT, 'package.json'))
+  const deps = listPkgDeps(pkg)
+  const facts = { runtime: [], frameworks: [], packageManager: '', tools: [], commands: [], aliases: [] }
+
+  // 1) 语言 / 运行时
+  if (pkg && pkg.engines && pkg.engines.node) facts.runtime.push(`Node ${pkg.engines.node} (package.json#engines)`)
+  const nvmrc = safeRead(path.join(PROJECT_ROOT, '.nvmrc'))
+  if (nvmrc && nvmrc.trim()) facts.runtime.push(`Node ${nvmrc.trim()} (.nvmrc)`)
+  if (deps.typescript) facts.runtime.push(`TypeScript ${deps.typescript}`)
+  const tsconfig = readJsonLoose(path.join(PROJECT_ROOT, 'tsconfig.json'))
+  if (tsconfig && tsconfig.compilerOptions && tsconfig.compilerOptions.target) {
+    facts.runtime.push(`TS target=${tsconfig.compilerOptions.target} (tsconfig.json)`)
+  }
+  const pyproject = safeRead(path.join(PROJECT_ROOT, 'pyproject.toml'))
+  if (pyproject) {
+    const m = pyproject.match(/requires-python\s*=\s*["']([^"']+)["']/)
+    if (m) facts.runtime.push(`Python ${m[1]} (pyproject.toml)`)
+  }
+  const goMod = safeRead(path.join(PROJECT_ROOT, 'go.mod'))
+  if (goMod) {
+    const m = goMod.match(/^go\s+(\d+(?:\.\d+)+)/m)
+    if (m) facts.runtime.push(`Go ${m[1]} (go.mod)`)
+  }
+
+  // 2) 框架与版本（range 原样）
+  for (const name of KNOWN_FRAMEWORKS) {
+    if (deps[name]) facts.frameworks.push(`${name} ${deps[name]}`)
+  }
+  const req = safeRead(path.join(PROJECT_ROOT, 'requirements.txt'))
+  if (req) {
+    for (const name of ['django', 'flask', 'fastapi', 'scrapy', 'sqlalchemy']) {
+      const m = req.match(new RegExp(`^\\s*${name}\\s*([=<>~!]?=?[\\w.]*)`, 'im'))
+      if (m) facts.frameworks.push(`${name} ${m[1] || ''}`.trim())
+    }
+  }
+  const pom = safeRead(path.join(PROJECT_ROOT, 'pom.xml'))
+  if (pom) {
+    for (const art of ['spring-boot-starter-web', 'spring-boot-starter-parent']) {
+      if (pom.includes(`<artifactId>${art}</artifactId>`)) facts.frameworks.push(`${art} (pom.xml)`)
+    }
+  }
+
+  // 3) 包管理器（锁文件优先级：pnpm > yarn > npm > go.sum > poetry）
+  for (const [file, label] of [
+    ['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['package-lock.json', 'npm'],
+    ['go.sum', 'go modules'], ['poetry.lock', 'poetry']
+  ]) {
+    if (fs.existsSync(path.join(PROJECT_ROOT, file))) { facts.packageManager = `${label} (${file})`; break }
+  }
+  if (!facts.packageManager && pkg && pkg.packageManager) {
+    facts.packageManager = `${pkg.packageManager} (package.json#packageManager)`
+  }
+
+  // 4) 构建 / 测试 / 样式工具（依赖名 + 配置文件存在性）
+  for (const name of KNOWN_TOOLS) {
+    if (deps[name]) facts.tools.push(`${name} ${deps[name]}`)
+  }
+  for (const cfg of KNOWN_CONFIG_FILES) {
+    if (fs.existsSync(path.join(PROJECT_ROOT, cfg))) facts.tools.push(`${cfg} 存在`)
+  }
+
+  // 5) 关键命令（scripts 原文，禁止改写）
+  if (pkg && pkg.scripts) {
+    for (const key of ['dev', 'build', 'lint', 'test']) {
+      if (pkg.scripts[key]) facts.commands.push(`${key}=${pkg.scripts[key]}`)
+    }
+  }
+
+  // 6) 路径别名（只收静态可读的，读不到不写）
+  facts.aliases.push(...extractAliasFromTsconfig(path.join(PROJECT_ROOT, 'tsconfig.json')))
+  facts.aliases.push(...extractAliasFromTsconfig(path.join(PROJECT_ROOT, 'jsconfig.json')))
+  facts.aliases.push(...extractAliasFromViteConfig())
+
+  return facts
+}
+
+/**
+ * 把技术栈事实渲染为 stack.md 的 SUMMARY 块行
+ * @param {Object} stack - discoverTechStack() 的返回值
+ * @returns {string[]} SUMMARY 行（每行一个事实类别）
+ */
+function formatStackSummary (stack) {
+  const lines = []
+  if (stack.runtime.length) lines.push(`- 语言/运行时: ${stack.runtime.join('; ')}`)
+  if (stack.frameworks.length) lines.push(`- 框架: ${stack.frameworks.join('; ')}`)
+  if (stack.packageManager) lines.push(`- 包管理器: ${stack.packageManager}`)
+  if (stack.tools.length) lines.push(`- 工具链: ${stack.tools.join('; ')}`)
+  if (stack.commands.length) lines.push(`- 关键命令: ${stack.commands.join(' | ')}`)
+  if (stack.aliases.length) lines.push(`- 路径别名: ${stack.aliases.join('; ')}`)
+  if (lines.length === 0) {
+    lines.push('- 未能从项目文件中静态抽取到技术栈事实（无 package.json / go.mod / pyproject.toml / pom.xml）')
+  }
+  return lines
+}
+
+// ─── 规范来源扫描 + 规则抽取 ──────────────────────────────────
+
+/** node 内建模块名（JS 配置里 require 这些不算「共享基座」） */
+const NODE_BUILTINS = new Set([
+  'fs', 'path', 'os', 'url', 'util', 'crypto', 'events', 'stream', 'http', 'https',
+  'zlib', 'assert', 'child_process', 'worker_threads', 'node:fs', 'node:path',
+  'node:os', 'node:url', 'node:util', 'node:child_process', 'node:module',
+  'node:crypto', 'node:process', 'node:assert', 'node:events'
+])
+
+/**
+ * 极简 INI 解析（.editorconfig 用），返回扁平的 {section, key, value} 列表
+ * @param {string} text - INI 文本
+ * @returns {Array<{section: string, key: string, value: string}>}
+ */
+function parseIni (text) {
+  const out = []
+  let section = ''
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue
+    const sec = line.match(/^\[(.+)\]$/)
+    if (sec) { section = sec[1]; continue }
+    const kv = line.match(/^([^=]+?)\s*=\s*(.*)$/)
+    if (kv) out.push({ section, key: kv[1].trim(), value: kv[2].trim() })
+  }
+  return out
+}
+
+/**
+ * 归一化 eslint 风格的规则值为可读字符串
+ * 'never' / ['error','never'] / ['error',2] / ['error',{code:120}] → 'never' / '2' / '120'
+ * @param {*} val - 规则值（string 或数组）
+ * @returns {string|null} null 表示无法归一化（规则不存在）
+ */
+function eslintRuleValue (val) {
+  if (val == null) return null
+  if (typeof val === 'string') return val
+  if (Array.isArray(val) && val.length > 1) {
+    const opt = val[1]
+    if (opt != null && typeof opt === 'object') {
+      if (opt.code != null) return String(opt.code) // max-len 的行宽在 code 字段
+      return JSON.stringify(opt)
+    }
+    return String(opt)
+  }
+  return null
+}
+
+/**
+ * 从 JSON 形式的配置中抽取跟踪的规则键（R4：只解析 JSON）
+ * @param {'eslint'|'oxlint'|'prettier'|'tsconfig'|'biome'} kind - 配置家族
+ * @param {Object} cfg - 已解析的配置对象
+ * @param {string} displayPath - 展示用来源名（进 rules 的 source 字段）
+ * @returns {Array<{source: string, key: string, value: string}>} 抽到的规则
+ */
+function extractTrackedRules (kind, cfg, displayPath) {
+  const out = []
+  const push = (key, value) => {
+    if (value != null) out.push({ source: displayPath, key, value: String(value) })
+  }
+  if (kind === 'eslint' || kind === 'oxlint') {
+    const rules = (cfg && cfg.rules) || {}
+    for (const key of ['indent', 'quotes', 'semi', 'max-len']) {
+      push(key, eslintRuleValue(rules[key]))
+    }
+  } else if (kind === 'prettier') {
+    for (const key of ['semi', 'singleQuote', 'printWidth']) {
+      if (cfg && cfg[key] !== undefined) push(key, cfg[key])
+    }
+  } else if (kind === 'tsconfig') {
+    const co = (cfg && cfg.compilerOptions) || {}
+    if (co.strict !== undefined) push('strict', co.strict)
+    if (co.paths) push('paths', Object.keys(co.paths).join(', '))
+  } else if (kind === 'biome') {
+    const fmt = (cfg && cfg.formatter) || {}
+    if (fmt.indentWidth !== undefined) push('indentWidth', fmt.indentWidth)
+    if (fmt.lineWidth !== undefined) push('lineWidth', fmt.lineWidth)
+    const jsFmt = (cfg && cfg.javascript && cfg.javascript.formatter) || {}
+    if (jsFmt.quoteStyle !== undefined) push('quoteStyle', jsFmt.quoteStyle)
+    if (jsFmt.semicolons !== undefined) push('semicolons', jsFmt.semicolons)
+  }
+  return out
+}
+
+/**
+ * 抽取 JS 配置里所有 `rules: { ... }` 块的内部文本（花括号配平，正确跨过嵌套的选项对象）
+ *
+ * 为什么不用正则直接截到第一个 `}`：规则值常是数组+对象（如 `['error', { args: 'none' }]`），
+ * 懒惰匹配会停在内层 `}` 上，把后面的规则整段漏掉。
+ * @param {string} text - 配置文件全文
+ * @returns {string[]} rules 块内部文本（可能多个，flat config 每个对象都可带 rules）
+ */
+function extractRuleBlocks (text) {
+  const blocks = []
+  const kwRe = /\brules\s*:\s*\{/g
+  let m
+  while ((m = kwRe.exec(text)) !== null) {
+    let depth = 1
+    let i = m.index + m[0].length
+    let quote = null
+    while (i < text.length && depth > 0) {
+      const ch = text[i]
+      if (quote) {
+        if (ch === '\\') { i += 2; continue }
+        if (ch === quote) quote = null
+      } else if (ch === '\'' || ch === '"' || ch === '`') {
+        quote = ch
+      } else if (ch === '{') {
+        depth++
+      } else if (ch === '}') {
+        depth--
+      }
+      i++
+    }
+    if (depth === 0) blocks.push(text.slice(m.index + m[0].length, i - 1))
+    kwRe.lastIndex = i
+  }
+  return blocks
+}
+
+/**
+ * 对 JS 形式的配置文件抽取两项确定性事实（R4，规则值无法静态求值）
+ *   1. 引用了哪个共享基座（require/import 的配置包名）
+ *   2. 显式关闭了哪些规则（只在 rules: {...} 块内匹配，'off' / 0 语义无歧义）
+ *
+ * 「显式关闭」的两道防误报闸门：
+ *   - 范围限定在 rules 块内 —— 块外任意 `key: 0`（如 maxWarnings: 0）不算规则
+ *   - 无 `/` 的裸键（如 camelcase）只认 'off'，不认 0 —— 裸键在 rules 块外同名属性太常见
+ * @param {string} absPath - JS 配置文件绝对路径
+ * @returns {{bases: string[], disabled: string[]}}
+ */
+function extractJsConfigFacts (absPath) {
+  const facts = { bases: [], disabled: [] }
+  const raw = safeRead(absPath)
+  if (raw == null) return facts
+  // new-02：先剥行级注释再扫描 —— 否则被注释掉的 `// rules: { 'x': 'off' }`
+  // 会被当成生效的显式关闭规则（假事实）
+  const text = stripLineComments(raw)
+  // require('x') / import ... from 'x' → 候选共享基座
+  const pkgRe = /(?:require\(\s*|from\s+)['"]([^'"]+)['"]/g
+  let m
+  while ((m = pkgRe.exec(text)) !== null) {
+    const name = m[1]
+    if (NODE_BUILTINS.has(name) || name.startsWith('.') || name.startsWith('node:')) continue
+    if (!facts.bases.includes(name)) facts.bases.push(name)
+  }
+  // 显式关闭：只在 rules: { ... } 块内匹配
+  for (const block of extractRuleBlocks(text)) {
+    // 带 / 的规则名（scoped rule，如 '@stylistic/max-len'）：'off' 或 0
+    const scopedRe = /['"]([^'"\n:]+\/[^'"\n:]+)['"]\s*:\s*(?:['"]off['"]|0(?![.\w]))/g
+    while ((m = scopedRe.exec(block)) !== null) {
+      if (!facts.disabled.includes(m[1])) facts.disabled.push(m[1])
+    }
+    // 无 / 的裸键（如 camelcase）：只认 'off'（'rule': 0 形态对裸键误报率高，不收）。
+    // 键必须「整键带引号」或「整键裸写」且前面不是引号/字符：否则会命中 'x/y' 内部的 y'，
+    // 把同一个规则的尾巴当成第二个键（误报）
+    const plainRe = /(?:['"]([\w-]+)['"]|(?<!['"\w-])([\w-]+))\s*:\s*['"]off['"]/g
+    while ((m = plainRe.exec(block)) !== null) {
+      const key = m[1] || m[2]
+      if (key && !facts.disabled.includes(key)) facts.disabled.push(key)
+    }
+  }
+  return facts
+}
+
+/**
+ * 渲染 JSON/INI 规则抽取结果的来源表单元格文案
+ * @param {Array<{key: string, value: string}>} rules - 该来源抽到的规则
+ * @param {boolean} parsedOk - 配置文件是否解析成功（false → 未能静态解析）
+ * @returns {string} 「抽取到什么」列的文案
+ */
+function labelExtracted (rules, parsedOk) {
+  if (!parsedOk) return '未能静态解析'
+  if (rules.length === 0) return '未能静态抽取到跟踪的规则键（indent/quotes/semi/max-len 等）'
+  return rules.map(r => `${r.key}=${r.value}`).join('; ')
+}
+
+/**
+ * 扫描项目编码规范来源 + 抽取可机读规则（升级为 { sources, rules }）
+ *
+ * sources: 每条 { path, type, scope, extracted }，scope 区分 project / global
+ * （scope=global 的来源只如实列出、不抽规则 —— 全局规则由宿主自动注入，
+ *  归纳进项目知识库会形成第二信源）。
+ * rules: 仅来自 scope='project' 的 JSON/INI 来源；JS 配置只记「共享基座 + 显式关闭」。
+ *
+ * @returns {{sources: Array<{path: string, type: string, scope: string, extracted: string}>,
+ *   rules: Array<{source: string, key: string, value: string}>}}
  */
 function discoverConventionSources () {
   const sources = []
+  const rules = []
+  const add = (relPath, type, scope, extracted) => sources.push({ path: relPath, type, scope, extracted: extracted || '—' })
+  const addRules = (rs) => { for (const r of rs) rules.push(r) }
 
-  // 1. 编辑器配置
-  const editorconfig = path.join(PROJECT_ROOT, '.editorconfig')
-  if (fs.existsSync(editorconfig)) sources.push({ path: '.editorconfig', type: 'editor' })
-
-  // 2. ESLint 配置（多种文件名）
-  for (const name of ['.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc', 'eslint.config.js', 'eslint.config.mjs']) {
-    const p = path.join(PROJECT_ROOT, name)
-    if (fs.existsSync(p)) { sources.push({ path: name, type: 'lint' }); break }
-  }
-
-  // 3. Prettier 配置
-  for (const name of ['.prettierrc', '.prettierrc.js', '.prettierrc.json', 'prettier.config.js']) {
-    const p = path.join(PROJECT_ROOT, name)
-    if (fs.existsSync(p)) { sources.push({ path: name, type: 'format' }); break }
-  }
-
-  // 4. Stylelint / commitlint 等
-  for (const name of ['.stylelintrc', '.stylelintrc.json', 'commitlint.config.js']) {
-    const p = path.join(PROJECT_ROOT, name)
-    if (fs.existsSync(p)) sources.push({ path: name, type: 'lint' })
-  }
-
-  // 5. CODEBUDDY.md（项目根 + 全局）
-  const projectCodebuddy = path.join(PROJECT_ROOT, 'CODEBUDDY.md')
-  if (fs.existsSync(projectCodebuddy)) sources.push({ path: 'CODEBUDDY.md', type: 'rules' })
-  const globalCodebuddy = path.join(process.env.HOME || process.env.USERPROFILE || '', '.codebuddy', 'CODEBUDDY.md')
-  if (fs.existsSync(globalCodebuddy)) sources.push({ path: '~/.codebuddy/CODEBUDDY.md', type: 'rules' })
-
-  // 6. rules/ 目录下的 .md / .mdc 规则文件（项目 rules + 全局 ~/.codebuddy/rules）
-  const home = process.env.HOME || process.env.USERPROFILE || ''
-  const rulesDirs = [
-    path.join(PROJECT_ROOT, 'rules'),
-    path.join(PROJECT_ROOT, '.codebuddy', 'rules'),
-    path.join(home, '.codebuddy', 'rules')  // 全局规则目录
-  ]
-  for (const rulesDir of rulesDirs) {
-    if (!fs.existsSync(rulesDir)) continue
-    try {
-      const files = fs.readdirSync(rulesDir).filter(f => f.endsWith('.md') || f.endsWith('.mdc'))
-      for (const f of files) {
-        const abs = path.join(rulesDir, f)
-        // 全局路径显示为 ~/ 前缀，项目内路径显示相对路径
-        const isGlobal = rulesDir.startsWith(home)
-        const display = isGlobal ? '~/.codebuddy/rules/' + f : path.relative(PROJECT_ROOT, abs).replace(/\\/g, '/')
-        sources.push({ path: display, type: 'rules' })
+  // 1) 编辑器配置（INI，可确定性解析）
+  const editorPath = path.join(PROJECT_ROOT, '.editorconfig')
+  if (fs.existsSync(editorPath)) {
+    const text = safeRead(editorPath)
+    const picked = []
+    if (text != null) {
+      const kvList = parseIni(text)
+      const tracked = ['indent_style', 'indent_size', 'max_line_length']
+      const seen = new Set()
+      // 两轮：优先取 [*] 全局段，再补任意段的首次出现
+      for (const preferGlobal of [true, false]) {
+        for (const { section, key, value } of kvList) {
+          if (!tracked.includes(key) || seen.has(key)) continue
+          const globalish = section === '*' || section === ''
+          if (globalish === preferGlobal) { seen.add(key); picked.push({ key, value }) }
+        }
       }
-    } catch (e) { /* ignore */ }
+    }
+    addRules(picked.map(r => ({ source: '.editorconfig', key: r.key, value: r.value })))
+    add('.editorconfig', 'editor', 'project', labelExtracted(picked, text != null))
   }
 
-  // 7. package.json 里的 lint/format 字段（间接信号）
+  // 2) ESLint / oxlint 配置（JSON 家族抽规则；JS 家族只记共享基座与显式关闭）
+  const lintFamilies = [
+    { names: ['.eslintrc.json', '.eslintrc'], kind: 'eslint', type: 'lint' },
+    { names: ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', '.eslintrc.js', '.eslintrc.cjs'], kind: 'js', type: 'lint' },
+    { names: ['.oxlintrc.json'], kind: 'oxlint', type: 'lint' }
+  ]
+  for (const family of lintFamilies) {
+    for (const name of family.names) {
+      if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+      if (family.kind === 'js') {
+        const facts = extractJsConfigFacts(path.join(PROJECT_ROOT, name))
+        const parts = []
+        if (facts.bases.length) parts.push(`共享基座: ${facts.bases.join(', ')}`)
+        if (facts.disabled.length) {
+          parts.push(`显式关闭: ${facts.disabled.join(', ')}`)
+          addRules([{ source: name, key: '显式关闭规则', value: facts.disabled.join(', ') }])
+        }
+        add(name, family.type, 'project', parts.length ? parts.join('；') : '未能静态解析（JS 配置仅记录共享基座与显式关闭规则）')
+      } else {
+        const cfg = readJsonLoose(path.join(PROJECT_ROOT, name))
+        const rs = cfg ? extractTrackedRules(family.kind, cfg, name) : []
+        addRules(rs)
+        add(name, family.type, 'project', labelExtracted(rs, cfg != null))
+      }
+      break // 同族只取第一个命中的配置文件（与 v2 行为一致）
+    }
+  }
+
+  // 3) Prettier 配置（JSON 家族 + package.json#prettier）
+  for (const name of ['.prettierrc', '.prettierrc.json']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    const cfg = readJsonLoose(path.join(PROJECT_ROOT, name))
+    const rs = cfg ? extractTrackedRules('prettier', cfg, name) : []
+    addRules(rs)
+    add(name, 'format', 'project', labelExtracted(rs, cfg != null))
+    break
+  }
+  for (const name of ['.prettierrc.js', '.prettierrc.cjs', '.prettierrc.mjs', '.prettierrc.yaml', 'prettier.config.js', 'prettier.config.cjs', 'prettier.config.mjs']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    const facts = extractJsConfigFacts(path.join(PROJECT_ROOT, name))
+    add(name, 'format', 'project', facts.bases.length ? `共享基座/插件: ${facts.bases.join(', ')}` : '未能静态解析（JS/YAML 配置）')
+    break
+  }
   const pkg = readJson(path.join(PROJECT_ROOT, 'package.json'))
-  if (pkg && pkg.scripts) {
-    const hasLint = pkg.scripts.lint || pkg.scripts['lint:fix']
-    if (hasLint) sources.push({ path: 'package.json#scripts.lint', type: 'lint' })
+  if (pkg && pkg.prettier && typeof pkg.prettier === 'object') {
+    const rs = extractTrackedRules('prettier', pkg.prettier, 'package.json#prettier')
+    addRules(rs)
+    add('package.json#prettier', 'format', 'project', labelExtracted(rs, true))
   }
 
-  return sources
+  // 4) Stylelint / commitlint / .gitmessage
+  for (const name of ['.stylelintrc', '.stylelintrc.json', '.stylelintrc.js', 'stylelint.config.js']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    add(name, 'lint', 'project', '—')
+    break
+  }
+  for (const name of ['commitlint.config.js', 'commitlint.config.cjs']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    const facts = extractJsConfigFacts(path.join(PROJECT_ROOT, name))
+    add(name, 'commit', 'project', facts.bases.length ? `共享基座: ${facts.bases.join(', ')}` : '未能静态解析（JS 配置）')
+    break
+  }
+  if (fs.existsSync(path.join(PROJECT_ROOT, '.gitmessage'))) add('.gitmessage', 'commit', 'project', '—')
+
+  // 5) tsconfig / jsconfig / biome（build / lint 事实）
+  for (const name of ['tsconfig.json', 'jsconfig.json']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    const cfg = readJsonLoose(path.join(PROJECT_ROOT, name))
+    const rs = cfg ? extractTrackedRules('tsconfig', cfg, name) : []
+    addRules(rs)
+    add(name, 'build', 'project', labelExtracted(rs, cfg != null))
+  }
+  for (const name of ['biome.json', 'biome.jsonc']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    const cfg = readJsonLoose(path.join(PROJECT_ROOT, name))
+    const rs = cfg ? extractTrackedRules('biome', cfg, name) : []
+    addRules(rs)
+    add(name, 'lint', 'project', labelExtracted(rs, cfg != null))
+  }
+
+  // 6) CODEBUDDY.md（项目根 + 全局；全局只列出、scope=global）
+  if (fs.existsSync(path.join(PROJECT_ROOT, 'CODEBUDDY.md'))) {
+    add('CODEBUDDY.md', 'rules', 'project', '由 AI 归纳（Markdown，不机读）')
+  }
+  const home = process.env.HOME || process.env.USERPROFILE || ''
+  const globalCodebuddy = home ? path.join(home, '.codebuddy', 'CODEBUDDY.md') : ''
+  if (globalCodebuddy && fs.existsSync(globalCodebuddy)) {
+    add('~/.codebuddy/CODEBUDDY.md', 'rules', 'global', '由宿主全局注入，不归纳进项目规范')
+  }
+
+  // 7) rules/ 目录（项目 rules + 项目 .codebuddy/rules + 全局 ~/.codebuddy/rules）
+  const rulesDirs = [
+    { dir: path.join(PROJECT_ROOT, 'rules'), scope: 'project' },
+    { dir: path.join(PROJECT_ROOT, '.codebuddy', 'rules'), scope: 'project' },
+    { dir: home ? path.join(home, '.codebuddy', 'rules') : '', scope: 'global' }
+  ]
+  for (const { dir, scope } of rulesDirs) {
+    if (!dir || !fs.existsSync(dir)) continue
+    try {
+      const files = fs.readdirSync(dir).filter(f => f.endsWith('.md') || f.endsWith('.mdc'))
+      for (const f of files) {
+        const display = scope === 'global'
+          ? `~/.codebuddy/rules/${f}`
+          : toSlash(path.relative(PROJECT_ROOT, path.join(dir, f)))
+        add(display, 'rules', scope, scope === 'global' ? '由宿主全局注入，不归纳进项目规范' : '由 AI 归纳（Markdown/mdc，不机读）')
+      }
+    } catch (e) { /* 目录不可读则跳过 */ }
+  }
+
+  // 8) package.json 里的 lint 字段（间接信号）
+  if (pkg && pkg.scripts && (pkg.scripts.lint || pkg.scripts['lint:fix'])) {
+    add('package.json#scripts.lint', 'lint', 'project', '—')
+  }
+
+  // 9) monorepo 标记 + 子包下探一层
+  let isMonorepo = false
+  for (const name of ['pnpm-workspace.yaml', 'lerna.json', 'turbo.json']) {
+    if (!fs.existsSync(path.join(PROJECT_ROOT, name))) continue
+    isMonorepo = true
+    const cfg = readJsonLoose(path.join(PROJECT_ROOT, name))
+    const packages = cfg && Array.isArray(cfg.packages) ? cfg.packages.join(', ') : ''
+    add(name, 'monorepo', 'project', packages ? `workspace: ${packages}` : '—')
+  }
+  if (isMonorepo) {
+    for (const dirName of ['packages', 'apps']) {
+      const dir = path.join(PROJECT_ROOT, dirName)
+      if (!fs.existsSync(dir)) continue
+      let subs = []
+      try {
+        subs = fs.readdirSync(dir).filter(d => { try { return fs.statSync(path.join(dir, d)).isDirectory() } catch (e) { return false } })
+      } catch (e) { subs = [] }
+      for (const sub of subs) {
+        const subRoot = path.join(dir, sub)
+        const rel = toSlash(path.relative(PROJECT_ROOT, subRoot))
+        for (const name of ['.eslintrc.json', '.prettierrc', '.prettierrc.json', 'tsconfig.json']) {
+          if (!fs.existsSync(path.join(subRoot, name))) continue
+          const cfg = readJsonLoose(path.join(subRoot, name))
+          const kind = name === 'tsconfig.json' ? 'tsconfig' : (name.includes('eslint') ? 'eslint' : 'prettier')
+          const rs = cfg ? extractTrackedRules(kind, cfg, `${rel}/${name}`) : []
+          addRules(rs)
+          add(`${rel}/${name}`, 'lint', 'project', labelExtracted(rs, cfg != null))
+        }
+        const subPkg = readJson(path.join(subRoot, 'package.json'))
+        if (subPkg && subPkg.scripts && subPkg.scripts.lint) {
+          add(`${rel}/package.json#scripts.lint`, 'lint', 'project', '—')
+        }
+      }
+    }
+  }
+
+  // 10) CI workflow（抽 lint / test 命令）
+  const workflowsDir = path.join(PROJECT_ROOT, '.github', 'workflows')
+  if (fs.existsSync(workflowsDir)) {
+    let ymlFiles = []
+    try { ymlFiles = fs.readdirSync(workflowsDir).filter(f => f.endsWith('.yml') || f.endsWith('.yaml')) } catch (e) { ymlFiles = [] }
+    for (const f of ymlFiles) {
+      const text = safeRead(path.join(workflowsDir, f))
+      if (text == null) continue
+      const cmds = []
+      for (const line of text.split(/\r?\n/)) {
+        const runMatch = line.match(/^\s*(?:-\s+)?run:\s*(.+)$/)
+        if (runMatch && /lint|test|eslint|vitest|jest/i.test(runMatch[1]) && !cmds.includes(runMatch[1].trim())) {
+          cmds.push(runMatch[1].trim())
+        }
+      }
+      add(`.github/workflows/${f}`, 'ci', 'project', cmds.length ? `lint/test 命令: ${escapeCell(cmds.slice(0, 5).join('; '))}` : '—')
+    }
+  }
+
+  // 11) 非 JS 栈（只列来源，技术栈事实归 stack.md）
+  for (const [name, type] of [['pyproject.toml', 'build'], ['pom.xml', 'build'], ['go.mod', 'build']]) {
+    if (fs.existsSync(path.join(PROJECT_ROOT, name))) add(name, type, 'project', '—')
+  }
+
+  return { sources, rules }
+}
+
+/**
+ * 把可机读规则渲染为 conventions.md 的 SUMMARY 块行（按来源分组）
+ * @param {Array<{source: string, key: string, value: string}>} rules - 规则列表
+ * @returns {string[]} SUMMARY 行
+ */
+function formatConventionSummary (rules) {
+  if (rules.length === 0) {
+    return ['- 未能静态解析出可机读规则（各来源的解析情况见下方规范来源表）']
+  }
+  const bySource = new Map()
+  for (const r of rules) {
+    if (!bySource.has(r.source)) bySource.set(r.source, [])
+    bySource.get(r.source).push(`${r.key}=${r.value}`)
+  }
+  return [...bySource.entries()].map(([src, kvs]) => `- ${src}: ${kvs.join('; ')}`)
+}
+
+/**
+ * 渲染规范来源表（SOURCES 块）行
+ * @param {Array<{path: string, type: string, scope: string, extracted: string}>} sources - 来源清单
+ * @returns {string[]} Markdown 表格行
+ */
+function formatSourcesTable (sources) {
+  if (sources.length === 0) return ['| （未检测到规范来源文件，请人工补充） | — | — | — |']
+  return [
+    '| 来源 | 类型 | scope | 抽取到什么 |',
+    '|------|------|-------|-----------|',
+    ...sources.map(s => `| ${escapeCell(s.path)} | ${s.type} | ${s.scope} | ${escapeCell(s.extracted)} |`)
+  ]
+}
+
+// ─── 骨架文档构建与块级合并 ──────────────────────────────────
+
+/**
+ * 从既有文档内容中抽取**全部** CUSTOM 区（AI / 人工维护区）
+ *
+ * 全局匹配而非只取第一个：文件有多个 CUSTOM 块时只取第一个会把第二个块的内容静默丢掉。
+ * 多块场景由调用方（writeCollabDoc / runRefreshProfile）拼接保留并出 warning 提示人工确认。
+ * @param {string|null} content - 既有文件内容（不存在为 null）
+ * @returns {string[]} 每个 CUSTOM 块的正文（不含标记行、不含尾部换行），按出现顺序
+ */
+function extractCustomBlocks (content) {
+  if (content == null) return []
+  const out = []
+  const re = /<!-- CUSTOM:START -->\r?\n([\s\S]*?)<!-- CUSTOM:END -->/g
+  let m
+  while ((m = re.exec(content)) !== null) out.push(m[1].replace(/\r?\n$/, ''))
+  return out
+}
+
+/**
+ * 旧版无标记文件整体迁移进 CUSTOM 区时的提示文案（new-07：按文件类型区分）
+ * conventions 有「旧规范来源表/旧摘要」的第二信源问题要点名；overview / stack / README
+ * 没有这些东西，用通用措辞（CUSTOM 之外的正文会被脚本重写）。
+ */
+const LEGACY_NOTES = {
+  conventions: '> 以下为 kb-init v3 之前生成的既有内容，整体迁移保留：\n' +
+    '> 注意：其中的旧「规范来源」表 / 旧摘要与新 SUMMARY/SOURCES 块并存会形成第二信源，请删除或改写。\n',
+  default: '> 以下为 kb-init v3 之前生成的既有内容，整体迁移保留：\n' +
+    '> 注意：CUSTOM 区之外的正文在重跑时会被脚本重写，手工内容请放入 CUSTOM 区维护。\n'
+}
+
+/**
+ * 取 CUSTOM 区内容：优先抽取既有标记块（多块全部拼接保留）；旧文件无标记时整体迁移
+ * （不冲掉 AI 生成内容，并按文件类型给迁移提示）；全新文件用默认骨架
+ * @param {string|null} content - 既有文件内容
+ * @param {string} defaultCustom - 默认 CUSTOM 骨架内容
+ * @param {string} [kind] - 文件类型（'conventions' | 'overview' | 'stack' | 'readme'），
+ *   决定旧版迁移提示文案（new-07）
+ * @returns {string} CUSTOM 区内容
+ */
+function extractCustomOrDefault (content, defaultCustom, kind) {
+  const blocks = extractCustomBlocks(content)
+  if (blocks.length > 0) return blocks.join('\n\n')
+  if (content != null) {
+    // v3 之前的 AI 生成文件没有区块标记：剥掉一级标题后整体迁移进 CUSTOM 区
+    const body = content.replace(/^#[^\n]*\n/, '').trim()
+    if (body) return (LEGACY_NOTES[kind] || LEGACY_NOTES.default) + '\n' + body
+  }
+  return defaultCustom
+}
+
+/**
+ * 抽掉所有区块标记块后的正文（new-03：检测 CUSTOM 之外的手工正文是否会被重写）
+ * @param {string|null} content - 文档内容
+ * @returns {string} 去块后的正文
+ */
+function stripAllBlocks (content) {
+  if (content == null) return ''
+  return content.replace(/<!-- (SUMMARY|SOURCES|DOMAINS|CUSTOM):START -->\r?\n?[\s\S]*?<!-- \1:END -->\r?\n?/g, '')
+}
+
+/**
+ * 判断旧文件在「脚本块与 CUSTOM 之外」是否有会被重写的正文（new-03）
+ *
+ * 归一化 CRLF 与空白后对比新旧去块正文。只提示不保内容：把任意正文塞进 CUSTOM
+ * 会产生第二信源（脚本块照样会重写自己的区域）。v2 无标记旧文件整体迁移进 CUSTOM
+ * 时也会命中本检测 —— 提示语义一致（引导用户把手工内容放进 CUSTOM 区）。
+ * @param {string|null} oldContent - 旧内容
+ * @param {string} newContent - 新构建内容
+ * @returns {boolean} true 表示旧文件存在块外正文且本次会被重写
+ */
+function outsideBodyChanged (oldContent, newContent) {
+  if (oldContent == null) return false
+  const norm = s => stripAllBlocks(s).replace(/\r\n/g, '\n').trim()
+  return norm(oldContent) !== norm(newContent)
+}
+
+/**
+ * 从既有 overview.md 的 DOMAINS 块抽取「域 → 关键词」映射（重跑时沿用旧表的关键词列）
+ * @param {string|null} content - 既有文件内容
+ * @returns {Map<string, string>} 域 id → 关键词单元格原文
+ */
+function extractDomainKeywords (content) {
+  const map = new Map()
+  if (content == null) return map
+  const m = content.match(/<!-- DOMAINS:START -->\r?\n([\s\S]*?)<!-- DOMAINS:END -->/)
+  if (!m) return map
+  for (const line of m[1].split(/\r?\n/)) {
+    const row = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|$/)
+    if (!row) continue
+    const domain = row[1].trim()
+    // 跳过表头与分隔行
+    if (domain === '域' || domain.startsWith('-') || domain.startsWith('（')) continue
+    map.set(domain, row[2].trim())
+  }
+  return map
+}
+
+/** overview.md 的默认 CUSTOM 骨架 */
+const OVERVIEW_CUSTOM_DEFAULT = [
+  '### 项目定位',
+  '<TODO>',
+  '',
+  '### 关键设计决策',
+  '<TODO>'
+].join('\n')
+
+/** stack.md 的默认 CUSTOM 骨架 */
+const STACK_CUSTOM_DEFAULT = [
+  '### 选型原因',
+  '<TODO>',
+  '',
+  '### 不可动的约束',
+  '<TODO>',
+  '',
+  '### 升级注意事项',
+  '<TODO>'
+].join('\n')
+
+/** conventions.md 的默认 CUSTOM 骨架 */
+const CONVENTIONS_CUSTOM_DEFAULT = [
+  '### 命名规范',
+  '<TODO>',
+  '',
+  '### 代码风格（归纳）',
+  '<TODO>',
+  '',
+  '### 注释规范',
+  '<TODO>',
+  '',
+  '### 目录结构规范',
+  '<TODO>',
+  '',
+  '### 提交与分支纪律',
+  '<TODO>'
+].join('\n')
+
+/**
+ * 构建顶层 overview.md（R7：脚本生成骨架，域列按真实目录产出，关键词列留给 AI）
+ * @param {string|null} pkgName - package.json#name（取不到为 null）
+ * @param {string[]} domains - 域 id 列表
+ * @param {string|null} oldContent - 既有 overview.md 内容（重跑时迁移 CUSTOM 与关键词列）
+ * @returns {string} 完整文档内容
+ */
+function buildOverviewDoc (pkgName, domains, oldContent) {
+  const keywords = extractDomainKeywords(oldContent)
+  const custom = extractCustomOrDefault(oldContent, OVERVIEW_CUSTOM_DEFAULT, 'overview')
+  const domainLines = domains.length > 0
+    ? [
+        '| 域 | 关键词 |',
+        '|----|--------|',
+        ...domains.map(d => `| ${d} | ${keywords.get(d) || '<TODO: AI 填关键词>'} |`)
+      ]
+    : ['（未扫描到业务域；空项目/空库是合法场景，可用 kb-init --project-type <type> 重新扫描）']
+  return [
+    `# ${pkgName || '项目'} — 项目总览`,
+    '',
+    '> 骨架由 kb-init 生成：DOMAINS 域地图由脚本维护（重跑时重写，沿用旧表关键词列）；',
+    '> 关键词列与 CUSTOM 区（项目定位、关键设计决策）由 AI / 人工维护。',
+    '> 技术栈事实不复制到本文件，统一见 common/stack.md。',
+    '',
+    MARK_DOMAINS[0],
+    ...domainLines,
+    MARK_DOMAINS[1],
+    '',
+    '## 技术栈',
+    '',
+    '技术栈事实（语言/框架/包管理器/命令/别名）见 [common/stack.md](common/stack.md)；编码规范见 [common/conventions.md](common/conventions.md)。',
+    '',
+    MARK_CUSTOM[0],
+    custom,
+    MARK_CUSTOM[1],
+    ''
+  ].join('\n')
+}
+
+/**
+ * 构建 common/stack.md（SUMMARY 块 = 技术栈事实，CUSTOM 区 = 选型解释）
+ * @param {Object} stack - discoverTechStack() 的返回值
+ * @param {string|null} oldContent - 既有 stack.md 内容（CUSTOM 迁移保留）
+ * @returns {string} 完整文档内容
+ */
+function buildStackDoc (stack, oldContent) {
+  return [
+    '# 技术栈',
+    '',
+    '> SUMMARY 块由 kb-init 脚本单写（重跑与 --refresh-profile 时重写），请勿手工修改；',
+    '> 事实行均为脚本原样抽取（版本 range、命令原文、配置值），不含判断性内容。',
+    '> 选型原因、不可动约束等解释写在 CUSTOM 区。',
+    '',
+    MARK_SUMMARY[0],
+    ...formatStackSummary(stack),
+    MARK_SUMMARY[1],
+    '',
+    '## 详细说明',
+    '',
+    MARK_CUSTOM[0],
+    extractCustomOrDefault(oldContent, STACK_CUSTOM_DEFAULT, 'stack'),
+    MARK_CUSTOM[1],
+    ''
+  ].join('\n')
+}
+
+/**
+ * 构建 common/conventions.md（SUMMARY = 可机读规则，SOURCES = 规范来源表，CUSTOM = 归纳规范）
+ * @param {Array<{source: string, key: string, value: string}>} rules - 可机读规则
+ * @param {Array<{path: string, type: string, scope: string, extracted: string}>} sources - 规范来源
+ * @param {string|null} oldContent - 既有 conventions.md 内容（CUSTOM 迁移保留）
+ * @returns {string} 完整文档内容
+ */
+function buildConventionsDoc (rules, sources, oldContent) {
+  return [
+    '# 编码规范',
+    '',
+    '> SUMMARY（可机读规则）与 SOURCES（规范来源表）由 kb-init 脚本单写，请勿手工修改。',
+    '> scope=global 的来源（全局 CODEBUDDY / 全局 rules）只如实列出，不归纳进本文件',
+    '> —— 全局规则由宿主自动注入，写进项目知识库会形成第二信源。',
+    '> 归纳性规范（不可机读的部分）写在 CUSTOM 区。',
+    '',
+    MARK_SUMMARY[0],
+    ...formatConventionSummary(rules),
+    MARK_SUMMARY[1],
+    '',
+    '## 规范来源',
+    '',
+    MARK_SOURCES[0],
+    ...formatSourcesTable(sources),
+    MARK_SOURCES[1],
+    '',
+    '## 归纳规范（AI 补充不可机读的部分）',
+    '',
+    MARK_CUSTOM[0],
+    extractCustomOrDefault(oldContent, CONVENTIONS_CUSTOM_DEFAULT, 'conventions'),
+    MARK_CUSTOM[1],
+    ''
+  ].join('\n')
+}
+
+/**
+ * 计算 meta.yaml 域项的 path 字段（new-01 裁决：**KB 相对路径**）
+ *
+ * 既有消费方都按 KB 相对解析：gen-docs.cjs 用 `path.join(KB_ROOT, domain.path, 'custom')`
+ * 探测手工文档，kb-update / gen-project-docs 的 SKILL 约定同。源码位置不丢信息：
+ * 由 `.profile.yaml` 的 source_root + 域 id（views/pages/service 启发式）可推。
+ * @param {string} d - 域 id
+ * @returns {string} KB 相对路径（`business/<域 id>`）
+ */
+function domainKbPath (d) {
+  return `business/${d}`
+}
+
+/**
+ * 构建 meta.yaml 骨架（仅不存在时生成；entry_files / description 由 AI 填充）
+ *
+ * 格式必须兼容两个行级正则消费方：
+ *   - skills/kb-update/kb-update.cjs：git 块下 hash、2 空格缩进的 `- id: "x"`、
+ *     域块内 path 与 entry_files（内联数组或 `- "..."` 列表）
+ *   - skills/gen-project-docs/gen-docs.cjs：`\n {2}- id: "x"` 域块 + path + 文件类字段
+ * @param {string[]} domains - 域 id 列表
+ * @returns {string} meta.yaml 内容
+ */
+function buildMetaYaml (domains) {
+  return [
+    '# 项目知识库索引 — 骨架由 kb-init 生成，entry_files / description 由 AI 补充',
+    '# 消费方 kb-update.cjs / gen-docs.cjs 按行级正则解析：请保持 2 空格缩进与引号格式',
+    'git:',
+    `  hash: "${gitHead()}"`,
+    '',
+    'domains:',
+    ...domains.flatMap(d => [
+      `  - id: "${d}"`,
+      `    path: "${domainKbPath(d)}"`,
+      '    description: ""',
+      '    entry_files: []'
+    ]),
+    ''
+  ].join('\n')
+}
+
+/**
+ * meta.yaml 生成 / 追加式合并（M-01：新增业务域要能补进 meta.yaml）
+ *
+ * - 文件不存在 → 生成完整骨架（git.hash + 全部域）
+ * - 文件已存在 → 只为「本次扫描新出现、文件里还没有」的域追加 domains 项；
+ *   已有域的 entry_files / description / path 与 git.hash 一律不动（属 AI 维护，
+ *   旧库即使还是源码相对 path 也交由 gen-docs 兼容，不改写）
+ *
+ * 追加位置用与 kb-update.cjs 同款的行级正则定位 domains 块末尾，保证追加结果仍可被消费方解析。
+ * 判重用宽松缩进（new-05：`^\s*- id:`），旧 meta 的 4 空格缩进也不会重复追加同 id。
+ * @param {string} metaPath - meta.yaml 路径
+ * @param {string[]} domains - 本次扫描的域 id 列表
+ * @returns {{content: string, old: string|null, addedIds: string[]}}
+ *   content 与 old 相同表示无需写盘；addedIds 为本次追加的域
+ */
+function mergeMetaYaml (metaPath, domains) {
+  const old = safeRead(metaPath)
+  if (old == null) {
+    return { content: buildMetaYaml(domains), old: null, addedIds: [...domains] }
+  }
+  // 读出已有域 id（new-05：宽松缩进判重，旧库 4 空格缩进也不重复追加）
+  const existingIds = new Set()
+  const idRe = /^\s*- id:\s*"([^"]+)"/gm
+  let m
+  while ((m = idRe.exec(old)) !== null) existingIds.add(m[1])
+  const addedIds = domains.filter(d => !existingIds.has(d))
+  if (addedIds.length === 0) return { content: old, old, addedIds: [] }
+
+  const block = addedIds.map(d => [
+    `  - id: "${d}"`,
+    `    path: "${domainKbPath(d)}"`,
+    '    description: ""',
+    '    entry_files: []'
+  ].join('\n')).join('\n')
+
+  // 定位 domains 块末尾（前瞻 \n\S 或 EOF，与消费方正则一致）；无 domains 段则文末补一段
+  const dm = old.match(/domains:\s*\n([\s\S]*?)(?=\n\S|$)/)
+  if (!dm) {
+    const sep = old.endsWith('\n') ? '' : '\n'
+    return { content: `${old}${sep}\ndomains:\n${block}\n`, old, addedIds }
+  }
+  const insertAt = dm.index + dm[0].length
+  const head = old.slice(0, insertAt)
+  const sep = head.endsWith('\n') ? '' : '\n'
+  return { content: `${head}${sep}${block}\n${old.slice(insertAt)}`, old, addedIds }
+}
+
+// ─── --refresh-profile 子命令 ──────────────────────────────────
+
+/**
+ * 探测已初始化的知识库根（m-10：判定 marker = meta.yaml，与消费侧 kb-profile / prompt 注入口径一致）
+ *
+ * 扁平布局优先，再扫一层端层目录；多候选都含 meta.yaml 时按 kb-update 同款打分择优
+ * （含 business/ +2、含 overview.md +1）。缺 .profile.yaml 但有 meta.yaml 照常判定为已初始化。
+ * @returns {{kbRoot: string|null, hasProfile: boolean}} kbRoot 为 null 表示未初始化
+ */
+function findKbRootByMeta () {
+  const docsRoot = path.join(PROJECT_ROOT, '.docs', 'llm-knowledge')
+  const candidates = [docsRoot]
+  try {
+    for (const ent of fs.readdirSync(docsRoot, { withFileTypes: true })) {
+      if (ent.isDirectory()) candidates.push(path.join(docsRoot, ent.name))
+    }
+  } catch (e) { /* .docs/llm-knowledge 不存在 → 未初始化 */ }
+  const withMeta = candidates.filter(dir => fs.existsSync(path.join(dir, 'meta.yaml')))
+  if (withMeta.length === 0) return { kbRoot: null, hasProfile: false }
+  const scored = withMeta.map(dir => {
+    let score = 0
+    if (fs.existsSync(path.join(dir, 'business'))) score += 2
+    if (fs.existsSync(path.join(dir, 'overview.md'))) score += 1
+    return { dir, score }
+  })
+  scored.sort((a, b) => b.score - a.score)
+  const best = scored[0].dir
+  return { kbRoot: best, hasProfile: fs.existsSync(path.join(best, '.profile.yaml')) }
+}
+
+/**
+ * 收集文档中指定脚本块的行（refresh 的行级 diff 基线）
+ * @param {string} content - 文档内容
+ * @param {string[]} blockNames - 块名列表（如 ['SUMMARY', 'SOURCES']）
+ * @returns {string[]} 块内行（保持文档顺序拼接）
+ */
+function collectBlockLines (content, blockNames) {
+  const out = []
+  for (const name of blockNames) {
+    const m = content.match(new RegExp(`<!-- ${name}:START -->\\r?\\n([\\s\\S]*?)<!-- ${name}:END -->`))
+    if (m) out.push(...m[1].split(/\r?\n/))
+  }
+  return out
+}
+
+/**
+ * 行级集合 diff（旧 SUMMARY 本身就是基线，不需要第二份指纹记录）
+ * @param {string[]} oldLines - 旧脚本块行
+ * @param {string[]} newLines - 新脚本块行
+ * @returns {{removed: string[], added: string[]}} 双向差集（忽略空行）
+ */
+function diffLineSets (oldLines, newLines) {
+  const norm = lines => new Set(lines.map(l => l.trim()).filter(Boolean))
+  const oldSet = norm(oldLines)
+  const newSet = norm(newLines)
+  return {
+    removed: [...oldSet].filter(l => !newSet.has(l)),
+    added: [...newSet].filter(l => !oldSet.has(l))
+  }
+}
+
+/**
+ * --refresh-profile 主流程：重抽技术栈与规则（扫描逻辑只在 kb-init 一处），
+ * 对 stack.md / conventions.md 块级合并（重写 SUMMARY/SOURCES，CUSTOM 原样保留），
+ * stdout 仅输出最终 JSON（人类可读日志走 stderr，消费方可直接 JSON.parse(stdout)）：
+ *
+ *   成功:           { changed: [{ file, removed, added }], unchanged: [file] }
+ *   缺 .profile.yaml: 同上 + warnings: ["缺少 .profile.yaml，已按 meta.yaml 判定并刷新"]（m-10）
+ *   写入失败:       同上 + errors: ["写入失败: <file>: <msg>"]，退出码 1（m-01）
+ *   未初始化:       { error: "..." }，退出码 1
+ *
+ * 退出码用 process.exitCode（不 process.exit）：管道下 exit 会截断未 flush 的 stdout JSON（m-14）
+ * @returns {void}
+ */
+function runRefreshProfile () {
+  console.error('kb-init v3 --refresh-profile — 重抽技术栈与编码规范，块级合并 + 漂移回报')
+  const warnings = []
+  const { kbRoot, hasProfile } = findKbRootByMeta()
+  if (!kbRoot) {
+    console.error('[ERROR] 知识库未初始化：未找到 .docs/llm-knowledge[/<platform>]/meta.yaml，请先运行 kb-init 正式初始化')
+    console.log(JSON.stringify({ error: '知识库未初始化（meta.yaml 不存在），请先运行 kb-init' }))
+    process.exitCode = 1
+    return
+  }
+  // m-10：判定 marker 是 meta.yaml（与消费侧一致）；.profile.yaml 缺失只 warning，不阻断
+  if (!hasProfile) {
+    const msg = '缺少 .profile.yaml，已按 meta.yaml 判定并刷新'
+    warnings.push(msg)
+    console.error(`[WARN] ${msg}`)
+  }
+  console.error(`知识库根: ${toSlash(path.relative(PROJECT_ROOT, kbRoot))}`)
+
+  const stack = discoverTechStack()
+  const { sources, rules } = discoverConventionSources()
+
+  const targets = [
+    { file: 'common/stack.md', abs: path.join(kbRoot, 'common', 'stack.md'), blocks: ['SUMMARY'], build: old => buildStackDoc(stack, old) },
+    { file: 'common/conventions.md', abs: path.join(kbRoot, 'common', 'conventions.md'), blocks: ['SUMMARY', 'SOURCES'], build: old => buildConventionsDoc(rules, sources, old) }
+  ]
+
+  const changed = []
+  const unchanged = []
+  const writeErrors = []
+  for (const t of targets) {
+    const oldContent = safeRead(t.abs)
+    const newContent = t.build(oldContent)
+    // 多个 CUSTOM 块：全部拼接保留（extractCustomOrDefault 已处理），另出 warning 请人工确认
+    if (extractCustomBlocks(oldContent).length > 1) {
+      const msg = `${t.file} 含多个 CUSTOM 区，已全部拼接保留，请人工确认合并结果`
+      warnings.push(msg)
+      console.error(`[WARN] ${msg}`)
+    }
+    const oldLines = oldContent != null ? collectBlockLines(oldContent, t.blocks) : []
+    const newLines = collectBlockLines(newContent, t.blocks)
+    const diff = diffLineSets(oldLines, newLines)
+    if (diff.removed.length === 0 && diff.added.length === 0) {
+      unchanged.push(t.file)
+      console.error(`  = ${t.file} 无漂移（CUSTOM 区原样保留）`)
+    } else {
+      changed.push({ file: t.file, removed: diff.removed, added: diff.added })
+      console.error(`  ± ${t.file} 检测到漂移: -${diff.removed.length} 行 / +${diff.added.length} 行`)
+    }
+    // 内容有变化才落盘（避免无漂移时产生 git 噪音）
+    if (oldContent === newContent) continue
+    // new-03：块外正文会被重写时出 warning（不静默丢弃、不塞进 CUSTOM 避免第二信源）
+    if (outsideBodyChanged(oldContent, newContent)) {
+      const msg = `${t.file} 在 CUSTOM 区之外存在正文，重写时该部分会被脚本刷新；手工内容请放入 CUSTOM 区维护`
+      warnings.push(msg)
+      console.error(`[WARN] ${msg}`)
+    }
+    try {
+      // new-04：KB 根可能缺 common/ 目录（遗留扁平库），写盘前兜底建目录，避免 ENOENT
+      fs.mkdirSync(path.dirname(t.abs), { recursive: true })
+      fs.writeFileSync(t.abs, newContent, 'utf-8')
+    } catch (e) {
+      writeErrors.push(`写入失败: ${t.file}: ${e.message}`)
+      console.error(`  ❌ 写入失败: ${t.abs}: ${e.message}`)
+    }
+  }
+
+  // stdout 只有这一段 JSON；errors/warnings 只在非空时携带（只增字段，不破坏成功路径的结构）
+  const result = { changed, unchanged }
+  if (writeErrors.length > 0) result.errors = writeErrors
+  if (warnings.length > 0) result.warnings = warnings
+  console.log(JSON.stringify(result, null, 2))
+  process.exitCode = writeErrors.length > 0 ? 1 : 0
 }
 
 // ─── 主逻辑 ──────────────────────────────────────────────────
 
-const args = process.argv.slice(2)
-const force = args.includes('--force')
-const dryRun = args.includes('--dry-run')
-const typeIdx = args.indexOf('--project-type')
-const manualType = typeIdx >= 0 ? args[typeIdx + 1] : null
+/**
+ * 主流程：画像 → 扫描 → 落盘骨架（块级合并保 CUSTOM）→ 收尾自检 → JSON 输出
+ * @returns {void}
+ */
+function main () {
+  const args = process.argv.slice(2)
+  if (args.includes('--refresh-profile')) {
+    runRefreshProfile()
+    return
+  }
+  const force = args.includes('--force')
+  const dryRun = args.includes('--dry-run')
+  const typeIdx = args.indexOf('--project-type')
+  const manualType = typeIdx >= 0 ? args[typeIdx + 1] : null
 
-// 1. 项目画像（支持手动覆盖）
-const projectType = manualType || inferProjectType()
-const sourceRoot = inferSourceRoot(projectType)
-const domainAxis = projectType === 'frontend' ? 'business' : 'feature'
-// 前端项目带端层 frontend/，其它项目类型无端层
-KB_ROOT = projectType === 'frontend' ? path.join(LLM_KB_BASE, 'frontend') : LLM_KB_BASE
-PROFILE_PATH = path.join(KB_ROOT, '.profile.yaml')
-const platform = projectType === 'frontend' ? 'frontend' : null
-const profile = { project_type: projectType, source_root: sourceRoot, domain_axis: domainAxis, ...(platform ? { platform } : {}) }
+  // 1. 项目画像（支持手动覆盖）
+  const projectType = manualType || inferProjectType()
+  const sourceRoot = inferSourceRoot(projectType)
+  const domainAxis = projectType === 'frontend' ? 'business' : 'feature'
+  // 前端项目带端层 frontend/，其它项目类型无端层。
+  // new-04：先探测已有 KB 根（与 refresh / 消费侧同款 meta.yaml 打分），命中则沿用 ——
+  // 「遗留扁平 KB + 新 frontend 类型」并存时不再按 projectType 硬拼出第二个根
+  const { kbRoot: existingKbRoot } = findKbRootByMeta()
+  const KB_ROOT = existingKbRoot || (projectType === 'frontend' ? path.join(LLM_KB_BASE, 'frontend') : LLM_KB_BASE)
+  const PROFILE_PATH = path.join(KB_ROOT, '.profile.yaml')
+  const platform = projectType === 'frontend' ? 'frontend' : null
 
-// 2. 扫描真实域
-const domains = discoverDomains(projectType, sourceRoot)
-// 2.5 扫描编码规范来源
-const conventionSources = discoverConventionSources()
+  // 2. 扫描真实域 / 规范来源与规则 / 技术栈事实
+  const domains = discoverDomains(projectType, sourceRoot)
+  const { sources, rules } = discoverConventionSources()
+  const stack = discoverTechStack()
+  const pkg = readJson(path.join(PROJECT_ROOT, 'package.json'))
 
-let created = 0; let skipped = 0
-const errors = []
+  const warnings = []
+  const errors = []
+  let created = 0
+  let skipped = 0
 
-console.log('kb-init v2 — 知识库目录骨架初始化（项目画像 + 动态域扫描）')
-console.log(`项目: ${PROJECT_ROOT}`)
-console.log(`画像: project_type=${projectType}, source_root=${sourceRoot}, domain_axis=${domainAxis}`)
-console.log(`识别到 ${domains.length} 个域: ${domains.join(', ') || '(空)'}`)
-console.log(`识别到 ${conventionSources.length} 个编码规范来源: ${conventionSources.map(s => s.path).join(', ') || '(无)'}\n`)
+  // R6：0 域不阻断（空项目/空库是合法场景），warning + stderr 提示手动指定类型
+  if (domains.length === 0) {
+    const msg = '未扫描到任何业务域（空项目/空库是合法场景，不阻断）；可用 --project-type <frontend|backend|plugin|library> 手动指定项目类型后重跑'
+    warnings.push(msg)
+    console.error(`[WARN] ${msg}`)
+  }
 
-// dry-run 模式：只输出候选域清单，不落盘（供 AI/用户确认后正式初始化）
-if (dryRun) {
-  console.log(JSON.stringify({
+  console.log('kb-init v3 — 知识库初始化（项目画像 + 动态域扫描 + 技术栈与规范抽取）')
+  console.log(`项目: ${PROJECT_ROOT}`)
+  console.log(`画像: project_type=${projectType}, source_root=${sourceRoot}, domain_axis=${domainAxis}`)
+  console.log(`识别到 ${domains.length} 个域: ${domains.join(', ') || '(空)'}`)
+  console.log(`识别到 ${sources.length} 个编码规范来源: ${sources.map(s => s.path).join(', ') || '(无)'}`)
+  console.log(`技术栈事实: ${formatStackSummary(stack).length} 类\n`)
+
+  // dry-run 模式：只输出候选清单，不落盘（供 AI/用户确认后正式初始化）
+  if (dryRun) {
+    console.log(JSON.stringify({
+      projectType,
+      sourceRoot,
+      domainAxis,
+      platform,
+      domains,
+      conventionSources: sources,
+      conventionRules: rules,
+      techStack: stack,
+      warnings,
+      templates: selectTemplates(projectType),
+      kbRoot: toSlash(path.relative(PROJECT_ROOT, KB_ROOT))
+    }, null, 2))
+    console.log('\n[DRY-RUN] 未落盘。确认域清单后去掉 --dry-run 正式初始化。')
+    // 用 exitCode 而非 exit：管道下 process.exit 会截断未 flush 的 stdout JSON（m-14）
+    process.exitCode = 0
+    return
+  }
+
+  // 3. 创建目录
+  const DIRS = [
+    ...domains.map(d => path.join(KB_ROOT, 'business', d)),
+    ...domains.map(d => path.join(KB_ROOT, 'business', d, 'custom')),
+    path.join(KB_ROOT, 'common'),
+    path.join(KB_ROOT, 'templates')
+  ]
+  for (const dir of DIRS) {
+    if (fs.existsSync(dir)) { skipped++; continue }
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      created++
+      console.log(`  ✅ ${toSlash(path.relative(PROJECT_ROOT, dir))}`)
+    } catch (e) { errors.push(`创建失败: ${dir}`) }
+  }
+
+  // 4. 写项目画像 .profile.yaml
+  if (!fs.existsSync(PROFILE_PATH) || force) {
+    const profileYaml = [
+      '# 项目画像 — 知识库动态生成的输入',
+      '# 由 kb-init 自动推断，可手动修改后重建',
+      `project_type: "${projectType}"`,
+      `source_root: "${sourceRoot}"`,
+      `domain_axis: "${domainAxis}"`,
+      ...(platform ? [`platform: "${platform}"`] : []),
+      ''
+    ].join('\n')
+    try {
+      fs.writeFileSync(PROFILE_PATH, profileYaml, 'utf-8')
+      created++
+      console.log('  ✅ .profile.yaml')
+    } catch (e) { errors.push(`写入失败: ${PROFILE_PATH}`) }
+  } else { skipped++ }
+
+  // 5/6/7. AI 协作文档与 README：统一「总是构建 → 与旧内容比对 → 有差异才写」（M-01）
+  //    文件已存在 ≠ 永不重写：否则新增业务域永远进不了 overview 的域地图与 meta.yaml。
+  //    CUSTOM 区由 extractCustomOrDefault 保留、关键词列由 extractDomainKeywords 沿用，
+  //    脚本块重写不会冲掉 AI / 人工内容；--force 与普通重跑在此语义一致。
+  //    README 的正文包在 CUSTOM 标记里，同样走块级合并（m-13：--force 不再整文件重置）
+  const writeCollabDoc = (absPath, displayName, build) => {
+    const oldContent = safeRead(absPath)
+    const newContent = build(oldContent)
+    // 多个 CUSTOM 块：全部拼接保留（extractCustomOrDefault 已处理），另出 warning 请人工确认（m-04）
+    if (extractCustomBlocks(oldContent).length > 1) {
+      const msg = `${displayName} 含多个 CUSTOM 区，已全部拼接保留，请人工确认合并结果`
+      warnings.push(msg)
+      console.error(`[WARN] ${msg}`)
+    }
+    if (oldContent === newContent) { skipped++; return }
+    // new-03：CUSTOM 区之外的手工正文（如 AI 手加的章节）会被脚本重写 ——
+    // 不静默丢弃、也不塞进 CUSTOM（第二信源），出 warning 指引放入 CUSTOM 区
+    if (outsideBodyChanged(oldContent, newContent)) {
+      const msg = `${displayName} 在 CUSTOM 区之外存在正文，重写时该部分会被脚本刷新；手工内容请放入 CUSTOM 区维护`
+      warnings.push(msg)
+      console.error(`[WARN] ${msg}`)
+    }
+    try {
+      fs.writeFileSync(absPath, newContent, 'utf-8')
+      created++
+      console.log(`  ✅ ${displayName}${oldContent == null ? '' : '（块级合并，CUSTOM 区保留）'}`)
+    } catch (e) { errors.push(`写入失败: ${absPath}`) }
+  }
+  for (const d of domains) {
+    writeCollabDoc(
+      path.join(KB_ROOT, 'business', d, 'custom', 'README.md'),
+      `business/${d}/custom/README.md`,
+      old => `# ${d} 域 — 手工文档索引\n\n<!-- CUSTOM:START -->\n${extractCustomOrDefault(old, '后续开发中由人工补充。', 'readme')}\n<!-- CUSTOM:END -->\n`
+    )
+  }
+  writeCollabDoc(
+    path.join(KB_ROOT, 'common', 'README.md'),
+    'common/README.md',
+    old => `# 通用知识\n\n<!-- CUSTOM:START -->\n${extractCustomOrDefault(old, '跨域共享的开发规范、常用库指南、技术专题。', 'readme')}\n<!-- CUSTOM:END -->\n`
+  )
+  writeCollabDoc(path.join(KB_ROOT, 'overview.md'), 'overview.md', old => buildOverviewDoc(pkg ? pkg.name : null, domains, old))
+  writeCollabDoc(path.join(KB_ROOT, 'common', 'stack.md'), 'common/stack.md', old => buildStackDoc(stack, old))
+  writeCollabDoc(path.join(KB_ROOT, 'common', 'conventions.md'), 'common/conventions.md', old => buildConventionsDoc(rules, sources, old))
+
+  // 8. meta.yaml：不存在时生成完整骨架；已存在时只为「本次扫描新出现的域」追加 domains 项
+  //    （M-01：已有域的 entry_files / description 属 AI，任何情况下一律不动，禁止整文件重写）
+  const metaPath = path.join(KB_ROOT, 'meta.yaml')
+  const metaMerge = mergeMetaYaml(metaPath, domains)
+  if (metaMerge.content === metaMerge.old) {
+    skipped++
+  } else {
+    try {
+      fs.writeFileSync(metaPath, metaMerge.content, 'utf-8')
+      created++
+      console.log(`  ✅ meta.yaml${metaMerge.old == null ? '（骨架；entry_files / description 由 AI 填充）' : `（追加新域: ${metaMerge.addedIds.join(', ')}）`}`)
+    } catch (e) { errors.push(`写入失败: ${metaPath}`) }
+  }
+
+  // 9. 模板缺失 warning（selectTemplates 声明的每个模板检查 Skill 目录存在性，防假模板）
+  const selectedTemplates = selectTemplates(projectType)
+  for (const name of selectedTemplates) {
+    const inCommon = fs.existsSync(path.join(TMPL_COMMON, `${name}.template.md`))
+    const inType = fs.existsSync(path.join(TMPL_BY_TYPE, projectType, `${name}.template.md`))
+    if (!inCommon && !inType) {
+      const msg = `selectTemplates 声明了模板 ${name}.template.md，但 Skill 模板目录中不存在（声明与实际不一致）`
+      warnings.push(msg)
+      console.error(`[WARN] ${msg}`)
+    }
+  }
+
+  // 10. 复制模板（common 通用模板 + 本项目类型的特有模板，Skill 捆绑 → 项目）
+  if (fs.existsSync(TMPL_COMMON)) {
+    for (const f of fs.readdirSync(TMPL_COMMON).filter(f => f.endsWith('.template.md'))) {
+      const dst = path.join(KB_ROOT, 'templates', f)
+      if (fs.existsSync(dst) && !force) { skipped++; continue }
+      try {
+        fs.copyFileSync(path.join(TMPL_COMMON, f), dst)
+        created++
+        console.log(`  ✅ templates/${f}`)
+      } catch (e) { errors.push(`复制失败: ${f}`) }
+    }
+  }
+  const typeTplDir = path.join(TMPL_BY_TYPE, projectType)
+  if (fs.existsSync(typeTplDir)) {
+    for (const f of fs.readdirSync(typeTplDir).filter(f => f.endsWith('.template.md'))) {
+      const base = f.replace('.template.md', '')
+      if (!selectedTemplates.includes(base)) continue
+      const dst = path.join(KB_ROOT, 'templates', f)
+      if (fs.existsSync(dst) && !force) { skipped++; continue }
+      try {
+        fs.copyFileSync(path.join(typeTplDir, f), dst)
+        created++
+        console.log(`  ✅ templates/${f}`)
+      } catch (e) { errors.push(`复制失败: ${f}`) }
+    }
+  }
+
+  // 11. 收尾自检（R1）：只校验脚本自身负责落盘的产物；
+  //     缺件 = 写入失败 → 非零退出 + missing[]；不对 AI 之后填什么做事前校验
+  const missing = []
+  const expectedArtifacts = [
+    PROFILE_PATH,
+    path.join(KB_ROOT, 'overview.md'),
+    path.join(KB_ROOT, 'meta.yaml'),
+    path.join(KB_ROOT, 'common', 'stack.md'),
+    path.join(KB_ROOT, 'common', 'conventions.md'),
+    ...selectedTemplates.map(n => path.join(KB_ROOT, 'templates', `${n}.template.md`))
+  ]
+  for (const p of expectedArtifacts) {
+    if (!fs.existsSync(p)) missing.push(toSlash(path.relative(PROJECT_ROOT, p)))
+  }
+  if (missing.length > 0) {
+    errors.push(`收尾自检发现产物缺失: ${missing.join(', ')}`)
+    missing.forEach(m => console.error(`  ❌ 缺失: ${m}`))
+  }
+
+  console.log(`\n完成: 创建 ${created}, 跳过 ${skipped}, 错误 ${errors.length}`)
+  if (errors.length) errors.forEach(e => console.error(`  ❌ ${e}`))
+
+  // 12. 输出 JSON 供 kb-init SKILL (AI) 消费（既有字段不变，只增字段）
+  console.log('\n' + JSON.stringify({
     projectType,
     sourceRoot,
     domainAxis,
     platform,
     domains,
-    conventionSources,
-    templates: selectTemplates(projectType),
-    kbRoot: path.relative(PROJECT_ROOT, KB_ROOT).replace(/\\/g, '/')
+    conventionSources: sources,
+    conventionRules: rules,
+    techStack: stack,
+    templates: selectedTemplates,
+    kbRoot: toSlash(path.relative(PROJECT_ROOT, KB_ROOT)),
+    warnings,
+    missing
   }, null, 2))
-  console.log('\n[DRY-RUN] 未落盘。确认域清单后去掉 --dry-run 正式初始化。')
-  process.exit(0)
+  // 用 exitCode 而非 exit：管道下 process.exit 会截断未 flush 的 stdout JSON（m-14），
+  // 让事件循环自然排空后再退出，脚本→AI 的输出契约才稳
+  process.exitCode = errors.length > 0 || missing.length > 0 ? 1 : 0
 }
 
-// 3. 创建目录
-const DIRS = [
-  ...domains.map(d => path.join(KB_ROOT, 'business', d)),
-  ...domains.map(d => path.join(KB_ROOT, 'business', d, 'custom')),
-  path.join(KB_ROOT, 'common'),
-  path.join(KB_ROOT, 'templates')
-]
-
-for (const dir of DIRS) {
-  if (fs.existsSync(dir)) { skipped++; continue }
-  try { fs.mkdirSync(dir, { recursive: true }); created++; console.log(`  ✅ ${path.relative(PROJECT_ROOT, dir)}`) } catch (e) { errors.push(`创建失败: ${dir}`) }
-}
-
-// 4. 写项目画像 .profile.yaml
-if (!fs.existsSync(PROFILE_PATH) || force) {
-  const profileYaml = [
-    '# 项目画像 — 知识库动态生成的输入',
-    '# 由 kb-init 自动推断，可手动修改后重建',
-    `project_type: "${profile.project_type}"`,
-    `source_root: "${profile.source_root}"`,
-    `domain_axis: "${profile.domain_axis}"`,
-    ...(profile.platform ? [`platform: "${profile.platform}"`] : []),
-    ''
-  ].join('\n')
-  try { fs.writeFileSync(PROFILE_PATH, profileYaml, 'utf-8'); created++; console.log('  ✅ .profile.yaml') } catch (e) { errors.push(`写入失败: ${PROFILE_PATH}`) }
-}
-
-// 5. custom/README.md
-const CUSTOM_README = (d) =>
-  `# ${d} 域 — 手工文档索引\n\n<!-- CUSTOM:START -->\n后续开发中由人工补充。\n<!-- CUSTOM:END -->\n`
-for (const d of domains) {
-  const f = path.join(KB_ROOT, 'business', d, 'custom', 'README.md')
-  if (fs.existsSync(f) && !force) { skipped++; continue }
-  try { fs.writeFileSync(f, CUSTOM_README(d), 'utf-8'); created++; console.log(`  ✅ business/${d}/custom/README.md`) } catch (e) { errors.push(`写入失败: ${f}`) }
-}
-
-// 6. common/README.md（通用切面索引）
-const COMMON_README = '# 通用知识\n\n<!-- CUSTOM:START -->\n跨域共享的开发规范、常用库指南、技术专题。\n<!-- CUSTOM:END -->\n'
-const commonReadme = path.join(KB_ROOT, 'common', 'README.md')
-if (!fs.existsSync(commonReadme) || force) {
-  try { fs.writeFileSync(commonReadme, COMMON_README, 'utf-8'); created++; console.log('  ✅ common/README.md') } catch (e) { errors.push(`写入失败: ${commonReadme}`) }
-}
-
-// 6.5 生成编码规范文档骨架（common/conventions.md）
-// 脚本只做「扫描来源 + 生成骨架」，真正的「总结规范」由 AI（kb-init SKILL）完成
-const conventionsPath = path.join(KB_ROOT, 'common', 'conventions.md')
-if (!fs.existsSync(conventionsPath) || force) {
-  const sourceRows = conventionSources.length > 0
-    ? conventionSources.map(s => `| ${s.path} | ${s.type} | |`).join('\n')
-    : '| （未检测到规范来源文件，请人工补充） | — | |'
-  const conventionsDoc = [
-    '# 编码规范',
-    '',
-    '> 本文档由 kb-init 初始化时生成骨架，规范来源由脚本扫描，具体内容需 AI 总结或人工补充。',
-    '',
-    '## 规范来源',
-    '',
-    '| 来源 | 类型 | 说明 |',
-    '|------|------|------|',
-    sourceRows,
-    '',
-    '## 编码规范清单',
-    '',
-    '<!-- CUSTOM:START -->',
-    '### 命名规范',
-    '<TODO>',
-    '',
-    '### 代码风格',
-    '<TODO>',
-    '',
-    '### 注释规范',
-    '<TODO>',
-    '',
-    '### 目录结构规范',
-    '<TODO>',
-    '',
-    '### 其他约定',
-    '<TODO>',
-    '<!-- CUSTOM:END -->',
-    ''
-  ].join('\n')
-  try { fs.writeFileSync(conventionsPath, conventionsDoc, 'utf-8'); created++; console.log('  ✅ common/conventions.md') } catch (e) { errors.push(`写入失败: ${conventionsPath}`) }
-}
-
-// 7. 复制模板（common + 本项目类型的特有模板，Skill 捆绑 → 项目）
-const selectedTemplates = selectTemplates(projectType)
-// 先复制 common 通用模板
-if (fs.existsSync(TMPL_COMMON)) {
-  for (const f of fs.readdirSync(TMPL_COMMON).filter(f => f.endsWith('.template.md'))) {
-    const dst = path.join(KB_ROOT, 'templates', f)
-    if (fs.existsSync(dst) && !force) { skipped++; continue }
-    fs.copyFileSync(path.join(TMPL_COMMON, f), dst)
-    created++; console.log(`  ✅ templates/${f}`)
-  }
-}
-// 再复制本项目类型的特有模板
-const typeTplDir = path.join(TMPL_BY_TYPE, projectType)
-if (fs.existsSync(typeTplDir)) {
-  for (const f of fs.readdirSync(typeTplDir).filter(f => f.endsWith('.template.md'))) {
-    const base = f.replace('.template.md', '')
-    if (!selectedTemplates.includes(base)) continue
-    const dst = path.join(KB_ROOT, 'templates', f)
-    if (fs.existsSync(dst) && !force) { skipped++; continue }
-    fs.copyFileSync(path.join(typeTplDir, f), dst)
-    created++; console.log(`  ✅ templates/${f}`)
-  }
-}
-
-console.log(`\n完成: 创建 ${created}, 跳过 ${skipped}, 错误 ${errors.length}`)
-if (errors.length) errors.forEach(e => console.error(`  ❌ ${e}`))
-
-// 8. 输出 JSON 供 kb-init SKILL (AI) 消费
-console.log('\n' + JSON.stringify({
-  projectType,
-  sourceRoot,
-  domainAxis,
-  platform,
-  domains,
-  conventionSources,
-  templates: selectedTemplates,
-  kbRoot: path.relative(PROJECT_ROOT, KB_ROOT).replace(/\\/g, '/')
-}, null, 2))
+main()

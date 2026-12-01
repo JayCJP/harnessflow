@@ -25,6 +25,7 @@ description: "自动生成项目结构化知识库文档。按项目画像（pro
 - 项目已通过 `kb-init` 初始化知识库骨架（含 `.profile.yaml`）
 - `meta.yaml` 各域已配置文件字段（`entry_files` 等，字段名按项目类型）
 - 源码根由 `.profile.yaml` 的 `source_root` 指定
+- `domains[].path` 为 **KB 相对路径**（`business/<域 id>`，指域文档在知识库内的位置，与文件字段的源码路径无关）；历史 KB 里若写成源码相对路径（如 `src/views/order`），custom 手工文档探测会自动回退按 `business/<id>/custom` 定位，两种写法都受保护，但新写入一律用 KB 相对
 
 ---
 
@@ -54,8 +55,11 @@ description: "自动生成项目结构化知识库文档。按项目画像（pro
 | 页面/结构 | — | pages.md | entry-files.md | routes.md | public-api.md |
 | 接口/能力 | — | api.md | commands.md | api.md | usage.md |
 | 数据/契约 | — | store.md | schemas.md | models.md | — |
+| 域内规范补充 | — | conventions.md | conventions.md | conventions.md | conventions.md |
 
 **通用 5 类**（overview/architecture/config/pitfalls/log）所有项目类型都生成；**特有切面**按 project_type 选择。
+
+**域内规范补充（`conventions.md`，域级 `business/<domain>/conventions.md`）**：记录**该域特有**的编码约定（命名 / 目录归属 / 局部实现模式）。与项目级 `common/conventions.md` 的分工：**域内特例 → 域文档，全局通用 → common**。两者同名不同层，检索与互链时按路径区分；common 层含机器可读的 SUMMARY 块（`kb-init --refresh-profile` 维护）+ AI 归纳的 CUSTOM 区，域级 conventions.md 由本 skill 与 `kb-update` 按 CUSTOM 批注规则维护。
 
 ---
 

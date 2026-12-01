@@ -1,6 +1,6 @@
 ---
 name: "kb-query"
-description: "渐进式分层知识库检索。三层检索：L1 overview关键词匹配定位域 → L2 meta.yaml精确筛选 → L3 按需加载文档。支持4种模式：需求拆解/技术方案/接口搜索/知识问答。自动触发：代码修改、需求分析、接口查找、技术方案、改bug、新增功能等场景。查找代码时应与 graphify 双源交叉验证（query/explain/path）。"
+description: "渐进式分层知识库检索。三层检索：L1 overview关键词匹配定位域 → L2 meta.yaml精确筛选 → L3 按需加载文档。支持5种模式：需求拆解/技术方案/接口搜索/知识问答/技术栈与规范问答。自动触发：代码修改、需求分析、接口查找、技术方案、改bug、新增功能等场景。查找代码时应与 graphify 双源交叉验证（query/explain/path）。"
 ---
 
 # kb-query — 渐进式分层知识库检索（全局 Skill）
@@ -73,6 +73,7 @@ description: "渐进式分层知识库检索。三层检索：L1 overview关键�
 | **B-技术方案** | 设计技术方案、评估改动 | `overview.md` + `pages.md` + `api.md` + `store.md` + `architecture.md` |
 | **C-接口搜索** | 查找特定 API | `api.md` → 未命中则 `search_content` |
 | **D-知识问答** | 业务概念、流程、字段含义 | `overview.md` → 按需 `architecture.md` / `pitfalls.md` / `custom/` |
+| **E-技术栈/规范问答** | 「这个库能不能用」「这种写法合规吗」 | `common/stack.md` + `common/conventions.md`（路径基于 KB root；SUMMARY 块是脚本抽的事实，CUSTOM 区是 AI/人工写的解释） |
 
 ### L4: 深度搜索（兜底）
 

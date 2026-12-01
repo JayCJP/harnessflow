@@ -96,6 +96,9 @@ npm run version:sync            # 不升版本，以主清单为准修复遗漏�
 只改「当前版本声明」不碰 CODEBUDDY.md / phases.js 里「2.3.1 起 Phase 重排」这类**历史版本标记**。
 新增版本声明位置时，只改脚本顶部的 `DECLARATIONS` 数组一处。
 
+`.plugins-cache.json` 是**未入库的机器本地缓存**：干净 clone / CI 上本来就不存在，
+因此它缺失只输出 warning 并跳过（不计入「N 处声明」），文件存在但解析不出才是致命错误。
+
 ## 状态文件纪律（铁律）
 
 - 🚫 **不手改** `.codebuddy/plans/<storyId>/e2e-state.json` / `dev-pass.json` —— 全部由脚本签发/推进，`enforce-state-file.js` hook 会拦截并记录违规

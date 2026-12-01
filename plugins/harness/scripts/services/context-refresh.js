@@ -32,6 +32,7 @@ const path = require('path')
 const { execSync } = require('child_process')
 const { getStoryDir, readStateFile, getPhaseName, PHASE_ARTIFACTS, loadRepos, checkOpenQuestions } = require('../lib/state')
 const { ARTIFACT } = require('../lib/artifacts')
+const { resolveKbRoot } = require('../lib/kb-profile')
 const experience = require('./experience')
 
 /**
@@ -456,12 +457,13 @@ function evidenceKbRefresh (storyId) {
   for (const [repoName, root] of Object.entries(repos.repos)) {
     try {
       if (!root || !fs.existsSync(root)) continue
-      // 知识库根已从 .docs/llm-knowledge/frontend 改为 .docs/llm-knowledge（去掉 frontend 硬编码层）
-      // 向后兼容：先找新路径，找不到回退旧 frontend 路径
-      const newMetaPath = path.join(root, '.docs', 'llm-knowledge', 'meta.yaml')
-      const legacyMetaPath = path.join(root, '.docs', 'llm-knowledge', 'frontend', 'meta.yaml')
-      const metaPath = fs.existsSync(newMetaPath) ? newMetaPath : (fs.existsSync(legacyMetaPath) ? legacyMetaPath : null)
-      if (!metaPath) continue
+      // 知识库根定位收敛到 lib/kb-profile 的 resolveKbRoot —— 选根打分口径与 skill 侧
+      // kb-update.cjs 的自动探测同源（business/ +2、overview.md +1，同分扁平优先），
+      // 消除此前「新路径优先、回退 frontend 旧路径」的第二份实现；任意端层（frontend/h5/…）
+      // 均可命中，行为兼容收敛前
+      const kbRoot = resolveKbRoot(root, ['meta.yaml'])
+      if (!kbRoot) continue
+      const metaPath = path.join(kbRoot, 'meta.yaml')
       foundAny = true
       let recordedHash = ''
       try {
@@ -478,7 +480,7 @@ function evidenceKbRefresh (storyId) {
     } catch (e) { /* 单仓库失败跳过 */ }
   }
   if (!foundAny) {
-    lines.push('- 未找到知识库 meta.yaml（`.docs/llm-knowledge/meta.yaml`）')
+    lines.push('- 未找到知识库 meta.yaml（`.docs/llm-knowledge[/<端层>]/meta.yaml`）')
   }
   return lines
 }

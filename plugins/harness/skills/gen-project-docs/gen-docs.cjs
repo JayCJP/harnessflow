@@ -136,8 +136,26 @@ for (const domain of domains) {
       if (fs.existsSync(fp)) files.all.push(fp)
     }
   }
-  const customDir = path.join(KB_ROOT, domain.path, 'custom')
-  const hasCustom = fs.existsSync(customDir) && fs.readdirSync(customDir).filter(f => f.endsWith('.md')).length > 0
+  // custom 定位双候选（new-01）: domains[].path 语义 v3 起统一为 **KB 相对路径**
+  // （business/<域 id>）；但历史 KB（kb-init 旧版）写的是源码相对路径（src/views/order），
+  // 直接 path.join(KB_ROOT, domain.path, 'custom') 会拼出不存在的目录、
+  // hasCustom 静默报 false —— 手工文档保护失效。两个候选都探测，旧库不被丢下:
+  //   1) 按字段原文拼（新语义: KB_ROOT/business/order/custom）
+  //   2) 回退按域 id 拼 KB_ROOT/business/<id>/custom（旧语义: path 是源码相对时真实位置）
+  // new-08: path 已声明为 KB 相对（business/…）时**只认它**，不再并列探两种候选 ——
+  // 否则 meta 被手改成 business/<别的域> 时会命中另一个域的 custom 目录、误报 hasCustom
+  const pathIsKbRelative = typeof domain.path === 'string' && /^business[\\/]/.test(domain.path)
+  const customCandidates = pathIsKbRelative
+    ? [path.join(KB_ROOT, domain.path, 'custom')]
+    : [
+        path.join(KB_ROOT, domain.path, 'custom'),
+        path.join(KB_ROOT, 'business', domain.id, 'custom')
+      ]
+  const customDir = customCandidates.find(dir => fs.existsSync(dir)) || null
+  // new-08: kb-init 给每个域写的占位 custom/README.md 恒存在，若把它算作手工文档，
+  // hasCustom 对任何 kb-init 库都恒为 true、失去区分能力。只统计 README.md 之外的 md
+  const hasCustom = !!customDir &&
+    fs.readdirSync(customDir).filter(f => f.endsWith('.md') && f !== 'README.md').length > 0
   result.domains.push({ id: domain.id, path: domain.path, files, hasCustom })
 }
 

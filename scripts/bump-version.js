@@ -208,6 +208,21 @@ function refreshCacheMtime (text) {
 }
 
 /**
+ * 判断某声明点的「缺失」是否属于可跳过的正常情况
+ *
+ * .plugins-cache.json 是安装器写的**本地缓存、不入库**，干净 clone / CI 上本来就不存在。
+ * 它缺失不是「漏改版本」，而是「这台机器还没装过该插件」—— 若按致命错误处理，
+ * `npm run version:bump` 与 `version:check` 在这类环境永远不可用（2026-12-01 实测踩到）。
+ * 只有「未跟踪声明点 + 文件不存在」才算可跳过；文件存在但解析不出仍按致命错误。
+ *
+ * @param {{ decl: Object, err: string|null }} state - 声明点状态
+ * @returns {boolean} true = 可跳过
+ */
+function isOptionalMissing (state) {
+  return !state.decl.tracked && state.err === '文件不存在'
+}
+
+/**
  * 主流程
  *
  * @param {string[]} argv - process.argv.slice(2)
@@ -230,6 +245,11 @@ function main (argv) {
     const versions = [...new Set(states.filter(s => s.version).map(s => s.version))]
     let bad = false
     for (const s of states) {
+      if (s.err && isOptionalMissing(s)) {
+        // 未入库的本地缓存缺失属正常（干净 clone / CI），只提示不判失败
+        console.log(`  ⚠ ${s.decl.file}: ${s.err}（本地缓存未生成，已跳过）`)
+        continue
+      }
       if (s.err) {
         console.log(`  ✗ ${s.decl.file}: ${s.err}`)
         bad = true
@@ -243,7 +263,8 @@ function main (argv) {
       return 1
     }
     if (bad) return 1
-    console.log(`\n✓ 全部 ${states.length} 处声明一致: ${versions[0]}`)
+    const checked = states.filter(s => !isOptionalMissing(s)).length
+    console.log(`\n✓ 全部 ${checked} 处声明一致: ${versions[0]}`)
     return 0
   }
 
@@ -279,16 +300,25 @@ function main (argv) {
     for (const s of drift) console.log(`      ${s.decl.file}: ${s.version}`)
   }
   const missing = states.filter(s => !s.version)
-  if (missing.length > 0) {
+  const fatal = missing.filter(s => !isOptionalMissing(s))
+  if (fatal.length > 0) {
     console.error('✗ 以下声明点无法读取版本，拒绝批量更新:')
-    for (const s of missing) console.error(`    ${s.decl.file}: ${s.err || '无版本'}`)
+    for (const s of fatal) console.error(`    ${s.decl.file}: ${s.err || '无版本'}`)
     return 1
+  }
+  // 未入库的本地缓存（.plugins-cache.json）不存在时跳过，不阻断升级
+  const skipped = missing.filter(s => isOptionalMissing(s))
+  if (skipped.length > 0) {
+    console.log('  ⚠ 以下本地缓存未生成，已跳过:')
+    for (const s of skipped) console.log(`      ${s.decl.file}: ${s.err}`)
   }
 
   // ── 逐点替换并写回 ───────────────────────────────────────────
   // 注意：oldV 用每个声明点自身的当前版本（s.version），而非基准 —— 这样 drift 点
   // （如 README 仍是 2.3.1 而主清单是 2.3.2）也能被正确替换，否则正则找不到目标串。
   for (const s of states) {
+    // 可选声明点缺失（本地缓存未生成）无内容可替换，跳过
+    if (isOptionalMissing(s)) continue
     const full = path.join(ROOT, s.decl.file)
     let text = replaceDeclaration(s.decl, s.text, s.version, target)
 
@@ -308,14 +338,15 @@ function main (argv) {
 
   // ── 写后复核 ─────────────────────────────────────────────────
   const after = DECLARATIONS.map(decl => ({ decl, ...readDeclaration(decl) }))
-  const wrong = after.filter(s => s.version !== target)
+  const wrong = after.filter(s => s.version !== target && !isOptionalMissing(s))
   if (wrong.length > 0) {
     console.error('\n✗ 写后复核失败，以下声明点未更新:')
     for (const s of wrong) console.error(`    ${s.decl.file}: ${s.version || s.err}`)
     return 1
   }
 
-  console.log(`\n✓ 全部 ${DECLARATIONS.length} 处声明已更新为 ${target}`)
+  const updated = after.filter(s => s.version === target).length
+  console.log(`\n✓ 全部 ${updated} 处声明已更新为 ${target}`)
   console.log('')
   console.log('下一步：')
   console.log('  1. cd plugins/harness && npm test   # 确认测试仍全绿')

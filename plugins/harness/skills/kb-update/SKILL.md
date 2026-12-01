@@ -34,6 +34,8 @@ domains:
     entry_files: ["plugins/harness/scripts/lib/*.js"]   # 插件项目示例（无端层）
 ```
 
+> `domains[].path` 是 **KB 相对路径**（`business/<域 id>`，指域文档在知识库内的位置，与 `entry_files` 的源码路径无关）。历史 KB 里若写成源码相对路径（如 `src/views/order`），消费侧（gen-docs 的 custom 手工文档探测）会自动回退按 `business/<id>` 定位，两种写法都被兼容，但新写入一律用 KB 相对。
+
 > 前端项目的 `meta.yaml` 与 `business/` 都位于端层 `frontend/` 下：`.docs/llm-knowledge/frontend/meta.yaml`、`.docs/llm-knowledge/frontend/business/settings/`。脚本会自动探测到该端层根，无需 `--kb-root`。
 
 **知识库根（KB root）自动探测**：脚本不再硬编码 `.docs/llm-knowledge`，而是按下列候选依次探测 `meta.yaml`：
@@ -104,7 +106,24 @@ node "<skill_dir>/kb-update.cjs" --help                # 打印用法
 | 原型文档去重 | `meta.yaml#design_docs` 已登记的 story 不再出现在 `designDocs`，改报 `skippedDesignStories`，避免同一份原型文档被反复搬运 |
 | 原型文档目标域 | **不猜**：只采信 story `e2e-state.json` 的显式 `domain`；匹配不到则 `targetDomain: null` + `warnings`，由 AI/人工决定 |
 
-### Step 2: AI 增量更新文档
+### Step 2: 技术栈/规范漂移检测（refresh-profile）🆕
+
+先跑 `kb-init` 的 `--refresh-profile` 子命令，重抽各仓技术栈与可机读规范、做块级合并（只重写 SUMMARY / SOURCES 块，CUSTOM 区原样保留），并按行级 diff 回报漂移：
+
+```bash
+node "<skill_dir>/../kb-init/kb-init.cjs" --refresh-profile
+```
+
+stdout **只含最终 JSON**（人类可读日志全走 stderr），直接整体 `JSON.parse(stdout)`，不要按「末段/最后一段」截取。正常结构：`{ changed: [{ file, removed: [], added: [] }], unchanged: [...] }`；无漂移不落盘。
+
+> 多仓 Story：`kb-init.cjs` 以**当前工作目录**为项目根，需在 `repos.json` 的每个仓根目录下分别执行一次（各仓技术栈与规范本就不同），再汇总各仓的 `changed`。
+
+- **`changed` 非空** → 技术栈/规范发生了漂移：把漂移内容（removed / added 行）写进 `log.md` 记录，并让 AI 重写受影响文件 CUSTOM 区的解释段（选型原因 / 不可动约束 / 升级注意）——SUMMARY / SOURCES 块已由脚本刷新，AI 只维护 CUSTOM 区。
+- **未初始化（缺 `meta.yaml`）** → 退出码 1，stdout 为 `{ error: "..." }`：如实告知用户「知识库未初始化，无法检测技术栈漂移」，并按下方容错章节的既有未初始化流程处理，**不要中断主流程的判断**（知识库更新本身照常进行或按容错跳过）。
+- **写入失败** → 退出码 1，stdout 为 `{ changed, unchanged, errors: [...] }`：把 `errors` 如实回报（写进交付说明 / `log.md`），**不要把写入失败当成「无漂移」**。
+- **缺 `.profile.yaml` 但有 `meta.yaml`** → 退出码 0，`warnings` 非空：如实转述 warnings，照常处理 `changed`。
+
+### Step 3: AI 增量更新文档
 
 对每个受影响域：
 1. 读取已有文档
@@ -112,13 +131,13 @@ node "<skill_dir>/kb-update.cjs" --help                # 打印用法
 3. 扫描变更文件，提取新增/修改的函数、组件、API
 4. 更新对应文档（overview / pages / api / store 等）
 
-### Step 3: 更新索引
+### Step 4: 更新索引
 
 - `meta.yaml` `git.hash` = 当前 HEAD
 - 更新 `doc_stats` 计数
 - 追加 `log.md` 记录
 
-### Step 4: 沉淀原型设计文档 🆕
+### Step 5: 沉淀原型设计文档 🆕
 
 对 `designDocs` 中的每一项：
 1. 检查 `targetDomain` 是否非空
@@ -146,7 +165,7 @@ domains:
 
 ```
 prototype-analysis.md (plans/)
-    ↓ Step 4 自动迁移
+    ↓ Step 5 自动迁移
 design/<doc>.md (knowledge base)
     ↓ meta.yaml 索引
 keyword search → L1 domain match → L3 load design doc

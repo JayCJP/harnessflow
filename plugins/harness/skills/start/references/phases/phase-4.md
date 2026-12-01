@@ -38,6 +38,7 @@ Agent 注册名 **`release-assistant`**（发布助手）。调用 `use_skill("k
 | 调用成功才算完成 | `use_skill("kb-update")` 返回失败时不要把本 Phase 报成完成；门控看不出来，但没人会回来补 |
 | 与 Phase 0 的呼应 | Phase 0 需求分析师用 `kb-query` 读知识库，本 Phase 写回去 —— 这条回路断了，下个 Story 的检索就查不到本次的经验 |
 | hash 时点 | 知识库更新发生在提交之前，`meta.yaml` 的 `git.hash` 反映的是**评审时点**，不是提交时点。记录与 `HEAD` 不一致属正常，不要为此重跑 |
+| 技术栈漂移 | 技术栈/编码规范发生变化时**不得只更新业务域文档** —— 需先跑 `kb-init.cjs --refresh-profile` 刷新 SUMMARY 块，把漂移记进 `log.md`，并同步维护 CUSTOM 区解释段 |
 
 知识库相关 skill：`kb-init`（初始化）/ `kb-query`（检索）/ `kb-update`（增量更新）。
 
