@@ -1,40 +1,20 @@
 #!/usr/bin/env node
 /**
- * kb-init.cjs — 知识库初始化脚本（v3：技术栈事实抽取 + 规范规则抽取 + 骨架直生成 + 块级合并）
+ * kb-init.cjs — 知识库初始化脚本（技术栈事实抽取 + 规范规则抽取 + 骨架直生成 + 块级合并）
  *
- * 自包含于 kb-init Skill 目录中，可从任意项目调用（仅依赖 node 内建模块，零运行时依赖）。
- *
- * 核心设计「脚本抽事实，AI 写解释」：
- *   - SUMMARY / SOURCES / DOMAINS 块由脚本单写（同一项目重复运行结果一致，可复现）；
- *   - CUSTOM 区归 AI / 人工维护：重跑与 --force 都只重写脚本块，CUSTOM 任何情况下不冲掉；
- *   - SUMMARY 只放脚本事实（版本 range 原样、命令原文、配置值），判断性内容一律归 CUSTOM 区。
- *
- * v3 变更（相对 v2）：
- *   1. plugin 自根修复：cwd 自身有 plugin.json 或（.claude-plugin + agents/）时 source_root="."
- *      （v2 在插件根目录自身运行会误判 domains 为空）
- *   2. 新增 discoverTechStack()：纯 fs 抽取技术栈事实（语言/运行时、框架、包管理器、
- *      工具链、关键命令原文、路径别名），落盘 common/stack.md 的 SUMMARY 块
- *   3. discoverConventionSources() 升级为 { sources, rules }：
- *      补 tsconfig/biome/oxlint/monorepo/CI/commitlint/非 JS 栈等来源，每条来源带 scope；
- *      只解析 JSON/INI 等可确定性解析的格式；JS 形式配置只记录「共享基座 + 显式关闭规则」
- *      （R4）；抽不到写「未能静态解析」，禁止写「未配置」；scope=global 的来源只列出、
- *      不抽规则（全局规则由宿主自动注入，写进项目知识库会形成第二信源）
- *   4. 脚本直接生成 overview.md / common/stack.md / common/conventions.md / meta.yaml 骨架
- *      （R1/R7：AI 只补关键词列、CUSTOM 区与 entry_files/description，不再是空壳）
- *   5. 0 域不阻断（R6）：warnings + stderr 提示 --project-type，退出码 0
- *   6. selectTemplates 声明的每个模板做存在性检查，缺失 → warning（防「假模板」复发）
- *   7. 收尾自检（R1）：脚本自身负责落盘的产物缺失 → 非零退出 + JSON missing[]
- *   8. --refresh-profile 子命令：重抽技术栈与规则做块级合并，按行级 diff 输出 JSON 漂移回报
- *
- * 用法:
- *   node kb-init.cjs [--dry-run] [--force] [--project-type <frontend|backend|plugin|library>]
- *   node kb-init.cjs --refresh-profile
- *     （--refresh-profile 的 stdout 仅输出最终 JSON，人类可读日志走 stderr：
- *        成功 → { changed: [{ file, removed, added }], unchanged: [file] }
- *        缺 .profile.yaml → 同上 + warnings[]（按 meta.yaml 判定并照常刷新）
- *        写入失败 → 同上 + errors[]，退出码 1
- *        未初始化 → { error: "..." }，退出码 1；
- *      退出码统一用 process.exitCode，不 process.exit —— 管道下 exit 会截断 stdout JSON）
+ * 自包含于 kb-init Skill 目录，仅依赖 node 内建模块，可从任意项目调用（零运行时依赖）。
+ * 核心设计「脚本抽事实，AI 写解释」，common/stack.md 三层结构：
+ *   SUMMARY 值层（脚本单写、可复现：版本 range / 命令原文 / 配置值原样，缺失维度显式成行、
+ *   不写生成时间以保幂等）、ROLES 判断层（AI 维护：角色映射 / 必须 / 禁止 / 待确认，
+ *   存在即保留、脚本只校验不重写）、CUSTOM 解释层（AI / 人工维护，重跑与 --force 不冲掉）。
+ * 对外契约：区块标记 MARK_*（SUMMARY / SOURCES / DOMAINS / ROLES / CUSTOM）文案不可更改，
+ * 读侧 scripts/lib/kb-profile.js 按标记抠摘要、以 800 字符预算注入 prompt（两侧有意重复，
+ * 不新增共享模块）；stdout 只输出 JSON（人类可读日志走 stderr），退出码统一用
+ * process.exitCode（管道下 exit 会截断 stdout JSON）。
+ * 边界：只做纯 fs 静态扫描、不猜 —— 抽不到写「未能静态解析」，禁止写「未配置」；
+ * scope=global 的全局规则只列出、不归纳（宿主已注入，写进项目库即第二信源）。
+ * 用法: node kb-init.cjs [--dry-run] [--force] [--project-type <frontend|backend|plugin|library>]
+ *       node kb-init.cjs --refresh-profile（重抽技术栈与规则，块级合并 + JSON 漂移回报）
  */
 
 const fs = require('fs')
@@ -43,7 +23,7 @@ const { execSync } = require('child_process')
 
 // Skill 捆绑目录
 const SKILL_DIR = __dirname
-// v2 起：模板分套存放（common + 各 project_type）
+// 模板分套存放（common + 各 project_type）
 const TMPL_COMMON = path.join(SKILL_DIR, 'templates', 'common')
 const TMPL_BY_TYPE = path.join(SKILL_DIR, 'templates')
 // 目标项目（调用时的 cwd）
@@ -55,7 +35,13 @@ const LLM_KB_BASE = path.join(PROJECT_ROOT, '.docs', 'llm-knowledge')
 const MARK_SUMMARY = ['<!-- SUMMARY:START -->', '<!-- SUMMARY:END -->']
 const MARK_SOURCES = ['<!-- SOURCES:START -->', '<!-- SOURCES:END -->']
 const MARK_DOMAINS = ['<!-- DOMAINS:START -->', '<!-- DOMAINS:END -->']
+const MARK_ROLES = ['<!-- ROLES:START -->', '<!-- ROLES:END -->']
 const MARK_CUSTOM = ['<!-- CUSTOM:START -->', '<!-- CUSTOM:END -->']
+
+// 标记同步提醒（KB_STACK_EVIDENCE 方案 §4.2）：区块标记共四类位置需要同步 ——
+// ①本处常量（写侧）②stripAllBlocks 的块名正则 ③scripts/lib/kb-profile.js 的读侧常量
+// （与 skill 自包含要求形成**有意重复**，不新增共享模块）④SKILL.md 标记说明 + 测试字面量。
+// 新增块名漏改任意一处会造成「误报块外正文 / 读不到块」的静默缺陷。
 
 // ─── 基础工具 ──────────────────────────────────────────────────
 
@@ -81,11 +67,11 @@ function readJson (p) {
 }
 
 /**
- * 剥除「行首注释」与「独占行的块注释」（new-02：JS 配置扫描与 JSON 宽松解析共用）
+ * 剥除「行首注释」与「独占行的块注释」（JS 配置扫描与 JSON 宽松解析共用）
  *
  * 为什么只删行首 / 独占行形态：全局删 // 会打挂含 // 的字符串字面量
  * （如 .prettierrc 的 `"$schema": "https://json.schemastore.org/prettierrc"`）。
- * 同时解决 new-02：被注释掉的 `// rules: { 'x': 'off' }` 若不先剥掉，
+ * 被注释掉的 `// rules: { 'x': 'off' }` 若不先剥掉，
  * 会被后续的显式关闭抽取当成生效规则（假事实）。
  * @param {string} text - 原文
  * @returns {string} 剥注释后的文本
@@ -203,7 +189,7 @@ function inferSourceRoot (projectType) {
   let result
   switch (projectType) {
     case 'plugin': {
-      // 自根修复：cwd 自身就是插件根（v2 在插件根目录运行会误判 domains 为空）
+      // 自根修复：cwd 自身就是插件根（否则在插件根目录运行会误判 domains 为空）
       if (isPluginSelfRoot()) { result = '.'; break }
       // 插件：找 plugins/ 下的第一个子目录，或 .claude-plugin 所在目录
       const pluginsDir = path.join(PROJECT_ROOT, 'plugins')
@@ -330,27 +316,25 @@ function selectTemplates (projectType) {
 
 // ─── 技术栈事实抽取（纯 fs，零依赖，可复现） ──────────────────────
 
-/** 已知框架/状态/UI 依赖名（命中 package.json deps 时进 SUMMARY，版本 range 原样保留） */
-const KNOWN_FRAMEWORKS = [
-  'vue', 'react', 'next', 'nuxt', '@nestjs/core', 'express', 'koa', '@angular/core',
-  'svelte', 'electron', 'vue-router', 'react-router', 'react-router-dom', 'pinia',
-  'vuex', '@reduxjs/toolkit', 'redux', 'element-plus', 'element-ui', 'antd',
-  'ant-design-vue', 'naive-ui', 'echarts', 'axios'
-]
-
-/** 已知构建/测试/样式工具依赖名 */
-const KNOWN_TOOLS = [
-  'vite', 'webpack', 'rollup', 'esbuild', 'typescript', 'vitest', 'jest', 'mocha',
-  'cypress', 'playwright', 'eslint', 'prettier', 'stylelint', 'biome', 'oxlint',
-  'sass', 'less', 'tailwindcss', 'postcss', 'autoprefixer'
-]
-
-/** 已知构建/测试配置文件（存在性即事实） */
-const KNOWN_CONFIG_FILES = [
-  'vite.config.js', 'vite.config.ts', 'vite.config.mjs', 'webpack.config.js',
-  'vitest.config.js', 'vitest.config.ts', 'jest.config.js', 'jest.config.cjs',
-  'tailwind.config.js', 'tailwind.config.ts'
-]
+/**
+ * SUMMARY 表格「缺失措辞」唯一信源
+ *
+ * 为什么文案集中在此：missing[] 只存维度 key（runtime / pkgManager / styles …），
+ * 措辞在 formatStackSummary 渲染时按 key 映射 —— 避免措辞硬编码进抽取逻辑，
+ * 也保证「没查到」与「不存在」在各维度措辞统一、每个缺失维度都显式成行（不整行消失）。
+ */
+const STACK_MISSING_TEXT = {
+  language: '未声明（无 tsconfig / jsconfig / package.json#type）',
+  runtime: '未声明（无 engines / .nvmrc / tsconfig / jsconfig target）',
+  pkgManager: '未发现锁文件（依赖不可复现）',
+  styles: '未识别样式方案（依赖与配置文件均无命中）',
+  prodDeps: '无 dependencies',
+  devDeps: '无 devDependencies',
+  commands: '无 scripts',
+  env: '未检测到可静态解析的环境配置（无 vite.config.* / .env*.example）',
+  targets: '未声明浏览器目标',
+  aliases: '未配置别名'
+}
 
 /**
  * 合并 package.json 的 dependencies 与 devDependencies
@@ -410,107 +394,725 @@ function extractAliasFromViteConfig () {
 }
 
 /**
- * 抽取项目技术栈事实（R3：只放脚本事实，禁止判断性内容）
- * 取值来源：engines / .nvmrc / tsconfig.target / pyproject.requires-python / go.mod、
- * package.json deps、锁文件优先级（pnpm > yarn > npm > go.sum > poetry）、
- * 依赖名 + 配置文件存在性、scripts 中 dev/build/lint/test 的原文、tsconfig/vite 静态别名
- * @returns {{runtime: string[], frameworks: string[], packageManager: string,
- *   tools: string[], commands: string[], aliases: string[]}} 技术栈事实
+ * 为 package.json 脚本命令追加语义标注
+ *
+ * 规则（方案 §5.2 #3）：`test*` 含 vite build/webpack/rollup → 「构建，非测试」；
+ * 含 vitest/jest/node --test/playwright → 「测试」；`lint*` 含 lint-staged → 「仅暂存区」
+ * 并给出全仓命令（找 lint:all，否则给 eslint .）。
+ *
+ * 为什么标注只加在后缀括号里：命令原文是脚本事实（SUMMARY 层），改写原文会让
+ * 行级 diff 失效；语义标注是判断，必须括起以与原文区分（原文照抄、可复制执行）。
+ *
+ * @param {string} name - 脚本名（如 test / test:unit / lint）
+ * @param {string} cmd - 脚本命令原文
+ * @param {Object} [scripts] - package.json 的 scripts 全表（用于找全仓 lint 命令）
+ * @returns {string} 形如 `（构建，非测试）` 的标注串；无需标注返回 ''
+ */
+function annotateCommand (name, cmd, scripts) {
+  const notes = []
+  // test* 命令里跑的其实是构建器 → 点破「名为 test 实为构建」（防 Agent 拿它当测试命令）
+  if (/^test/.test(name) && /vite build|webpack|rollup/.test(cmd)) {
+    notes.push('构建，非测试')
+  } else if (/vitest|jest|node --test|playwright/.test(cmd)) {
+    // 真正的测试运行器（不限 test* 命名，如 unit: node --test 也要认）
+    notes.push('测试')
+  }
+  // lint 只查暂存区 → 附全仓脚本名，避免「lint 通过」只是查了暂存文件的错觉。
+  // 只给脚本名不展开命令原文 —— scripts 全量行里已单列 lint:all，展开会同一命令出现两次
+  if (/^lint/.test(name) && cmd.includes('lint-staged')) {
+    notes.push(scripts && scripts['lint:all'] ? '仅暂存区；全仓: lint:all' : '仅暂存区')
+  }
+  return notes.length ? `（${notes.join('；')}）` : ''
+}
+
+/**
+ * 抽取「环境与配置」维度（纯 fs 静态扫描）
+ *
+ * 只抽**可静态解析**项：vite.config.* 的 envDir / server.proxy 的 key / build.outDir、
+ * package.json scripts 里的 --mode 全集、.env*.example 的 key。
+ * 表达式类（`sourcemap: !isProd`、`legacy({...})` 条件挂载）**明确归为不可静态解析**，
+ * 写进 unparsed（渲染成「未能静态解析（<原文片段>）」）—— 不承诺抽取、也不写「未配置」。
+ *
+ * proxy key 的抽取方式：在 `proxy: { … }` 块内按「字符串 key + 花括号深度 == 0」位置感知匹配
+ * （配引号感知的花括号配平），兼容单行 / 多行两种写法；
+ * 嵌套对象里的 target / changeOrigin 在 depth>=1，天然不会被误抽成代理前缀。
+ *
+ * @param {Object|null} scripts - package.json 的 scripts 表（无 package.json 时为 null）
+ * @returns {{configFile: string, envDir: string, outDir: string, proxyPrefixes: string[],
+ *   sourcemap: string, modes: string[], envExampleKeys: string[],
+ *   unparsed: Array<{field: string, snippet: string}>}} 环境与配置事实
+ */
+function discoverEnvConfig (scripts) {
+  const result = {
+    configFile: '',
+    envDir: '',
+    outDir: '',
+    proxyPrefixes: [],
+    sourcemap: '',
+    modes: [],
+    envExampleKeys: [],
+    unparsed: []
+  }
+
+  // 1) scripts 里的 --mode 全集（不依赖 vite.config，任何构建器都适用）
+  if (scripts) {
+    const seen = new Set()
+    for (const cmd of Object.values(scripts)) {
+      if (typeof cmd !== 'string') continue
+      const re = /--mode[ =]([\w.-]+)/g
+      let m
+      while ((m = re.exec(cmd)) !== null) seen.add(m[1])
+    }
+    result.modes = [...seen]
+  }
+
+  // 2) .env*.example 的 key（存在即事实，多文件去重合并）
+  let rootFiles = []
+  try { rootFiles = fs.readdirSync(PROJECT_ROOT) } catch (e) { rootFiles = [] }
+  for (const f of rootFiles) {
+    if (!/^\.env[^/]*\.example$/.test(f)) continue
+    const text = safeRead(path.join(PROJECT_ROOT, f))
+    if (text == null) continue
+    for (const line of text.split(/\r?\n/)) {
+      const kv = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/)
+      if (kv && !result.envExampleKeys.includes(kv[1])) result.envExampleKeys.push(kv[1])
+    }
+  }
+
+  // 3) vite.config.* 的可静态解析字段（同族只取第一个命中的配置文件；先剥行注释防假事实）
+  for (const name of ['vite.config.js', 'vite.config.ts', 'vite.config.mjs']) {
+    const raw = safeRead(path.join(PROJECT_ROOT, name))
+    if (raw == null) continue
+    const text = stripLineComments(raw)
+    result.configFile = name
+    const envDir = text.match(/envDir\s*:\s*['"]([^'"]+)['"]/)
+    if (envDir) result.envDir = envDir[1]
+    const outDir = text.match(/outDir\s*:\s*['"]([^'"]+)['"]/)
+    if (outDir) result.outDir = outDir[1]
+    // sourcemap：字面量（true/false/'inline'）可解析；表达式（如 !isProd）明确不可
+    const sm = text.match(/sourcemap\s*:\s*([^,\n}]+)/)
+    if (sm) {
+      const val = sm[1].trim()
+      if (/^(?:true|false|['"][^'"]+['"])$/.test(val)) result.sourcemap = val.replace(/^['"]|['"]$/g, '')
+      else result.unparsed.push({ field: 'sourcemap', snippet: val })
+    }
+    // legacy(...) 的 targets 通常挂在条件表达式上（needLegacy && legacy({targets})），一律不可静态解析
+    if (/\blegacy\s*\(/.test(text)) result.unparsed.push({ field: 'legacy', snippet: '条件表达式' })
+    // proxy key：块内 depth-0 的字符串 key（嵌套的 target/changeOrigin 在 depth>=1，不收）
+    const pm = text.match(/\bproxy\s*:\s*\{/)
+    if (pm) {
+      // 引号感知的花括号配平：跨过字符串字面量里的 { }，找到 proxy 块边界
+      let i = pm.index + pm[0].length
+      let depth = 1
+      let quote = null
+      while (i < text.length && depth > 0) {
+        const ch = text[i]
+        if (quote) {
+          if (ch === '\\') { i += 2; continue }
+          if (ch === quote) quote = null
+        } else if (ch === '\'' || ch === '"' || ch === '`') {
+          quote = ch
+        } else if (ch === '{') {
+          depth++
+        } else if (ch === '}') {
+          depth--
+        }
+        i++
+      }
+      const block = depth === 0 ? text.slice(pm.index + pm[0].length, i - 1) : ''
+      // 块内逐字符扫深度 + 引号字符串：depth-0 处「字符串后紧跟 :」即代理前缀 key
+      // （用位置深度而非行首匹配 —— 单行写法 `{'/a': {...}, '/b': {...}}` 的第二个 key 也能抽到；
+      //   嵌套对象内的 'target'/'changeOrigin' 在 depth>=1，天然不收）
+      let d = 0
+      let k = 0
+      while (k < block.length) {
+        const ch = block[k]
+        if (ch === '{') { d++; k++; continue }
+        if (ch === '}') { d--; k++; continue }
+        if (ch === '\'' || ch === '"') {
+          // 扫到字符串结尾（处理转义）
+          let j = k + 1
+          while (j < block.length && block[j] !== ch) {
+            if (block[j] === '\\') j++
+            j++
+          }
+          // depth-0 且字符串后紧跟 : → 是 key；值字符串（后面不是 :）不收
+          if (d === 0 && /^\s*:/.test(block.slice(j + 1, j + 8))) {
+            const key = block.slice(k + 1, j)
+            if (!result.proxyPrefixes.includes(key)) result.proxyPrefixes.push(key)
+          }
+          k = j + 1
+          continue
+        }
+        k++
+      }
+    } else {
+      // proxy 字段**存在但不是字面量块**（如 vite 官方写法 `proxy: proxyConf` 引外部变量）
+      // → 归「不可静态解析」，**不是「未配置」**（formatEnvCell 不得再叠加 代理=未配置）
+      const pv = text.match(/\bproxy\s*:\s*([^\s,}]+)/)
+      if (pv) result.unparsed.push({ field: '代理', snippet: '非字面量' })
+    }
+    break
+  }
+  return result
+}
+
+/**
+ * 抽取 requirements.txt 的依赖行（非 JS 生态，全量、去注释与选项行）
+ * @returns {string[]} `name 版本约束` 形式（无约束时只有 name）
+ */
+function extractRequirementDeps () {
+  const text = safeRead(path.join(PROJECT_ROOT, 'requirements.txt'))
+  if (text == null) return []
+  const out = []
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    // # 注释、-r/-e 等选项行不是依赖
+    if (!line || line.startsWith('#') || line.startsWith('-')) continue
+    const m = line.match(/^([A-Za-z0-9_.-]+)\s*([=<>~!].*)?$/)
+    if (m) out.push(m[2] ? `${m[1]} ${m[2]}` : m[1])
+  }
+  return out
+}
+
+/**
+ * 抽取 pom.xml 的全部 artifactId（非 JS 生态，全量）
+ * @returns {string[]} artifactId 列表
+ */
+function extractPomDeps () {
+  const text = safeRead(path.join(PROJECT_ROOT, 'pom.xml'))
+  if (text == null) return []
+  const out = []
+  const re = /<artifactId>([^<]+)<\/artifactId>/g
+  let m
+  while ((m = re.exec(text)) !== null) out.push(m[1])
+  return out
+}
+
+/**
+ * 抽取项目技术栈事实（三类依赖全量导出，不猜角色）
+ *
+ * 设计原则（方案 §三）：脚本产事实全集、不产归类 —— 依赖按 dependencies /
+ * devDependencies / optionalDependencies 全量进摘要（白名单必然漏抽 vant 这类高影响依赖），
+ * 归类判断归 ROLES（AI 写、脚本校验）。每个维度缺失时 missing[] 记维度 key，
+ * 措辞由 STACK_MISSING_TEXT 在渲染时映射（缺失必须显式，禁止整行消失）。
+ *
+ * 取值维度：language（package.json#type + tsconfig/jsconfig 存在性）、
+ * runtime（engines / .nvmrc / .node-version / tsconfig+jsconfig target / pyproject / go.mod）、
+ * pkgManager（锁文件优先级 pnpm > yarn > bun > npm > go.sum > poetry）、
+ * prodDeps / devDeps / optionalDeps（全量，机制型包前置）、styles（依赖名命中）、
+ * commands（scripts 全量 + annotateCommand 语义标注）、env（discoverEnvConfig）、
+ * aliases（tsconfig/jsconfig/vite 静态可读）、targets（browserslist）。
+ *
+ * @returns {{language: string, runtime: string[], pkgManager: string, prodDeps: string[],
+ *   devDeps: string[], optionalDeps: string[], styles: string[], commands: string[],
+ *   env: Object, aliases: string[], targets: string, missing: string[], evidence: Object}}
+ *   技术栈事实；evidence 为各维度证据文件映射（供表格「证据」列）
  */
 function discoverTechStack () {
   const pkg = readJson(path.join(PROJECT_ROOT, 'package.json'))
   const deps = listPkgDeps(pkg)
-  const facts = { runtime: [], frameworks: [], packageManager: '', tools: [], commands: [], aliases: [] }
+  const facts = {
+    language: '',
+    runtime: [],
+    pkgManager: '',
+    prodDeps: [],
+    devDeps: [],
+    optionalDeps: [],
+    styles: [],
+    commands: [],
+    env: null,
+    aliases: [],
+    targets: '',
+    missing: [],
+    evidence: {}
+  }
 
-  // 1) 语言 / 运行时
-  if (pkg && pkg.engines && pkg.engines.node) facts.runtime.push(`Node ${pkg.engines.node} (package.json#engines)`)
-  const nvmrc = safeRead(path.join(PROJECT_ROOT, '.nvmrc'))
-  if (nvmrc && nvmrc.trim()) facts.runtime.push(`Node ${nvmrc.trim()} (.nvmrc)`)
-  if (deps.typescript) facts.runtime.push(`TypeScript ${deps.typescript}`)
-  const tsconfig = readJsonLoose(path.join(PROJECT_ROOT, 'tsconfig.json'))
-  if (tsconfig && tsconfig.compilerOptions && tsconfig.compilerOptions.target) {
-    facts.runtime.push(`TS target=${tsconfig.compilerOptions.target} (tsconfig.json)`)
+  // 1) 语言 / 模块（package.json#type + TypeScript 三源判定；jsconfig 不参与语言判定）
+  // 为什么 jsconfig 不算 TypeScript 信号：它是 **JS 项目**的 TS 语法配置（只贡献别名 / target），
+  // 写成「TypeScript」是假事实 —— 下游 Agent 会据此写 .ts 文件（假事实比缺失更危险）。
+  // TypeScript 三源：依赖含 typescript > 存在 tsconfig.json > src 下有 .ts/.tsx 源文件（取第一个命中）。
+  const langParts = []
+  const langEvi = []
+  if (pkg) {
+    langParts.push(pkg.type ? `JavaScript (type=${pkg.type})` : 'JavaScript（package.json 未声明 type）')
+    langEvi.push('package.json#type')
+  }
+  let hasTsSource = false
+  if (fs.existsSync(path.join(PROJECT_ROOT, 'src'))) {
+    try {
+      hasTsSource = fs.readdirSync(path.join(PROJECT_ROOT, 'src')).some(f => /\.tsx?$/.test(f))
+    } catch (e) { /* 目录不可读按无 TS 源处理 */ }
+  }
+  const hasTsconfig = fs.existsSync(path.join(PROJECT_ROOT, 'tsconfig.json'))
+  if (deps.typescript || hasTsconfig || hasTsSource) {
+    langParts.push('TypeScript')
+    langEvi.push(deps.typescript ? 'package.json#typescript' : (hasTsconfig ? 'tsconfig.json' : 'src 下 .ts/.tsx 文件'))
+  } else if (pkg && fs.existsSync(path.join(PROJECT_ROOT, 'jsconfig.json'))) {
+    // 纯 JS + jsconfig：语言仍是 JavaScript，jsconfig 只作为「别名 / target」事实列出
+    langParts.push('jsconfig.json（别名 / target）')
+    langEvi.push('jsconfig.json')
+  }
+  if (langParts.length > 0) {
+    facts.language = langParts.join(' · ')
+    facts.evidence.language = langEvi.join(' · ')
+  } else {
+    facts.missing.push('language')
+  }
+
+  // 2) 运行时（jsconfig.target 纳入 —— 实测项目 jsconfig 有 target 却抽不到，漏的是数据源）
+  let nodeDeclared = false
+  const runtimeEvi = []
+  if (pkg && pkg.engines && pkg.engines.node) {
+    facts.runtime.push(`Node ${pkg.engines.node} (package.json#engines)`)
+    runtimeEvi.push('package.json#engines')
+    nodeDeclared = true
+  }
+  const nvmrc = safeRead(path.join(PROJECT_ROOT, '.nvmrc')) || safeRead(path.join(PROJECT_ROOT, '.node-version'))
+  if (nvmrc && nvmrc.trim()) {
+    facts.runtime.push(`Node ${nvmrc.trim()} (.nvmrc)`)
+    runtimeEvi.push('.nvmrc')
+    nodeDeclared = true
+  }
+  if (deps.typescript) {
+    facts.runtime.push(`TypeScript ${deps.typescript}`)
+    runtimeEvi.push('package.json')
+  }
+  for (const name of ['tsconfig.json', 'jsconfig.json']) {
+    const cfg = readJsonLoose(path.join(PROJECT_ROOT, name))
+    if (cfg && cfg.compilerOptions && cfg.compilerOptions.target) {
+      // tsconfig → TS target；jsconfig 是 **JS 项目**的 TS 语法配置 → JS target，
+      // 与语言行的判定口径一致（纯 JS 项目出现「TS target=」是假事实，会让下游写 .ts）
+      const prefix = name === 'tsconfig.json' ? 'TS' : 'JS'
+      facts.runtime.push(`${prefix} target=${cfg.compilerOptions.target} (${name})`)
+      runtimeEvi.push(name)
+    }
   }
   const pyproject = safeRead(path.join(PROJECT_ROOT, 'pyproject.toml'))
   if (pyproject) {
     const m = pyproject.match(/requires-python\s*=\s*["']([^"']+)["']/)
-    if (m) facts.runtime.push(`Python ${m[1]} (pyproject.toml)`)
+    if (m) {
+      facts.runtime.push(`Python ${m[1]} (pyproject.toml)`)
+      runtimeEvi.push('pyproject.toml')
+    }
   }
   const goMod = safeRead(path.join(PROJECT_ROOT, 'go.mod'))
   if (goMod) {
     const m = goMod.match(/^go\s+(\d+(?:\.\d+)+)/m)
-    if (m) facts.runtime.push(`Go ${m[1]} (go.mod)`)
-  }
-
-  // 2) 框架与版本（range 原样）
-  for (const name of KNOWN_FRAMEWORKS) {
-    if (deps[name]) facts.frameworks.push(`${name} ${deps[name]}`)
-  }
-  const req = safeRead(path.join(PROJECT_ROOT, 'requirements.txt'))
-  if (req) {
-    for (const name of ['django', 'flask', 'fastapi', 'scrapy', 'sqlalchemy']) {
-      const m = req.match(new RegExp(`^\\s*${name}\\s*([=<>~!]?=?[\\w.]*)`, 'im'))
-      if (m) facts.frameworks.push(`${name} ${m[1] || ''}`.trim())
+    if (m) {
+      facts.runtime.push(`Go ${m[1]} (go.mod)`)
+      runtimeEvi.push('go.mod')
     }
   }
-  const pom = safeRead(path.join(PROJECT_ROOT, 'pom.xml'))
-  if (pom) {
-    for (const art of ['spring-boot-starter-web', 'spring-boot-starter-parent']) {
-      if (pom.includes(`<artifactId>${art}</artifactId>`)) facts.frameworks.push(`${art} (pom.xml)`)
-    }
+  if (facts.runtime.length === 0) {
+    facts.missing.push('runtime')
+  } else {
+    // JS 项目有其它运行时事实但 Node 版本无任何声明源 → 显式「Node 未声明」，不静默省略
+    if (pkg && !nodeDeclared) facts.runtime.push('Node 未声明')
+    facts.evidence.runtime = runtimeEvi.join(' · ')
   }
 
-  // 3) 包管理器（锁文件优先级：pnpm > yarn > npm > go.sum > poetry）
+  // 3) 包管理器（锁文件优先级：pnpm > yarn > bun > npm > go.sum > poetry，同生态就近）
+  let pkgManagerEvi = ''
   for (const [file, label] of [
-    ['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['package-lock.json', 'npm'],
-    ['go.sum', 'go modules'], ['poetry.lock', 'poetry']
+    ['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lockb', 'bun'],
+    ['package-lock.json', 'npm'], ['go.sum', 'go modules'], ['poetry.lock', 'poetry']
   ]) {
-    if (fs.existsSync(path.join(PROJECT_ROOT, file))) { facts.packageManager = `${label} (${file})`; break }
-  }
-  if (!facts.packageManager && pkg && pkg.packageManager) {
-    facts.packageManager = `${pkg.packageManager} (package.json#packageManager)`
-  }
-
-  // 4) 构建 / 测试 / 样式工具（依赖名 + 配置文件存在性）
-  for (const name of KNOWN_TOOLS) {
-    if (deps[name]) facts.tools.push(`${name} ${deps[name]}`)
-  }
-  for (const cfg of KNOWN_CONFIG_FILES) {
-    if (fs.existsSync(path.join(PROJECT_ROOT, cfg))) facts.tools.push(`${cfg} 存在`)
-  }
-
-  // 5) 关键命令（scripts 原文，禁止改写）
-  if (pkg && pkg.scripts) {
-    for (const key of ['dev', 'build', 'lint', 'test']) {
-      if (pkg.scripts[key]) facts.commands.push(`${key}=${pkg.scripts[key]}`)
+    if (fs.existsSync(path.join(PROJECT_ROOT, file))) {
+      facts.pkgManager = `${label} (${file})`
+      pkgManagerEvi = file
+      break
     }
   }
+  if (!facts.pkgManager && pkg && pkg.packageManager) {
+    facts.pkgManager = `${pkg.packageManager} (package.json#packageManager)`
+    pkgManagerEvi = 'package.json#packageManager'
+  }
+  if (facts.pkgManager) facts.evidence.pkgManager = pkgManagerEvi
+  else facts.missing.push('pkgManager')
 
-  // 6) 路径别名（只收静态可读的，读不到不写）
-  facts.aliases.push(...extractAliasFromTsconfig(path.join(PROJECT_ROOT, 'tsconfig.json')))
-  facts.aliases.push(...extractAliasFromTsconfig(path.join(PROJECT_ROOT, 'jsconfig.json')))
-  facts.aliases.push(...extractAliasFromViteConfig())
+  // 4) 样式方案（依赖名命中；只写「依赖名 + 版本」，方案判断归 ROLES —— 拿不准就不写归类）
+  if (pkg) {
+    const isStyleDep = (name) => {
+      if (['tailwindcss', 'windicss', 'unocss', 'less', 'sass', 'node-sass', 'styled-components', 'autoprefixer'].includes(name)) return true
+      return name.startsWith('sass-') || name.startsWith('less-') ||
+        name.startsWith('postcss-') || name.startsWith('styled-components-') ||
+        name.startsWith('@styled-components/')
+    }
+    for (const [name, ver] of Object.entries(deps)) {
+      if (isStyleDep(name)) facts.styles.push(`${name} ${ver}`)
+    }
+    // 证据列在 pkg 存在时就要设置（含无命中场景）—— 否则缺失行会被渲染层整行跳过
+    facts.evidence.styles = 'package.json'
+    if (facts.styles.length === 0) facts.missing.push('styles')
+  }
+
+  // 5) 依赖全量导出（白名单必然漏抽，全量 + ROLES 角色表补偿信息密度）
+  const depEntries = (obj) => Object.entries(obj || {}).map(([n, v]) => `${n} ${v}`)
+  if (pkg) {
+    facts.prodDeps = depEntries(pkg.dependencies)
+    facts.devDeps = depEntries(pkg.devDependencies)
+    facts.optionalDeps = depEntries(pkg.optionalDependencies)
+    facts.evidence.devDeps = 'package.json#devDependencies'
+    if (facts.optionalDeps.length > 0) facts.evidence.optionalDeps = 'package.json#optionalDependencies'
+    if (facts.devDeps.length === 0) facts.missing.push('devDeps')
+    // 机制型包（unplugin-* / plugin-* / @vitejs/*）在开发依赖里前置 ——
+    // 它们决定「怎么写代码」（auto-import / 按需引入），是写码前必须知道的依赖
+    if (facts.devDeps.length > 0) {
+      const isMechanism = (entry) => /^unplugin-|^plugin-|^@vitejs\//.test(entry.split(' ')[0])
+      facts.devDeps = [
+        ...facts.devDeps.filter(isMechanism),
+        ...facts.devDeps.filter(e => !isMechanism(e))
+      ]
+    }
+  }
+  // 非 JS 生态的依赖清单（requirements.txt / pom.xml）同样全量进生产依赖维度，不筛白名单
+  const reqDeps = extractRequirementDeps()
+  const pomDeps = extractPomDeps()
+  facts.prodDeps.push(...reqDeps, ...pomDeps)
+  if (pkg && facts.prodDeps.length === 0) facts.missing.push('prodDeps')
+  // 证据列只写**真实读到条目**的来源文件（requirements.txt / pom.xml 可能只有一个存在）
+  const prodEvi = []
+  if (pkg) prodEvi.push('package.json#dependencies')
+  if (reqDeps.length > 0) prodEvi.push('requirements.txt')
+  if (pomDeps.length > 0) prodEvi.push('pom.xml')
+  if (prodEvi.length > 0) facts.evidence.prodDeps = prodEvi.join(' · ')
+
+  // 6) 关键命令（scripts 全量原文 + 语义标注；原文照抄禁止改写）
+  if (pkg) {
+    facts.evidence.commands = 'package.json#scripts'
+    const scripts = pkg.scripts || {}
+    for (const [name, cmd] of Object.entries(scripts)) {
+      if (typeof cmd !== 'string') continue
+      facts.commands.push(`${name}=${cmd}${annotateCommand(name, cmd, scripts)}`)
+    }
+    if (facts.commands.length === 0) facts.missing.push('commands')
+  }
+
+  // 7) 环境与配置（只收可静态解析项；表达式类由 discoverEnvConfig 标「未能静态解析」）
+  facts.env = discoverEnvConfig(pkg ? pkg.scripts : null)
+  if (facts.env.configFile || facts.env.modes.length > 0 || facts.env.envExampleKeys.length > 0) {
+    facts.evidence.env = [
+      ...(facts.env.configFile ? [facts.env.configFile] : []),
+      ...(facts.env.modes.length > 0 ? ['package.json#scripts --mode'] : []),
+      ...(facts.env.envExampleKeys.length > 0 ? ['.env*.example'] : [])
+    ].join(' · ')
+  } else {
+    facts.missing.push('env')
+  }
+
+  // 8) 路径别名（只收静态可读的，读不到不写）
+  facts.aliases.push(
+    ...extractAliasFromTsconfig(path.join(PROJECT_ROOT, 'tsconfig.json')),
+    ...extractAliasFromTsconfig(path.join(PROJECT_ROOT, 'jsconfig.json')),
+    ...extractAliasFromViteConfig()
+  )
+  if (facts.aliases.length === 0) facts.missing.push('aliases')
+
+  // 9) 兼容目标（browserslist：package.json 或 .browserslistrc）
+  const bRc = safeRead(path.join(PROJECT_ROOT, '.browserslistrc'))
+  if (pkg && pkg.browserslist) {
+    facts.targets = typeof pkg.browserslist === 'string'
+      ? pkg.browserslist
+      : Object.entries(pkg.browserslist).map(([env, v]) => `${env}: ${Array.isArray(v) ? v.join(' ') : v}`).join('; ')
+    facts.evidence.targets = 'package.json#browserslist'
+  } else if (bRc != null) {
+    facts.targets = bRc.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#')).join(' ')
+    facts.evidence.targets = '.browserslistrc'
+  } else {
+    facts.missing.push('targets')
+  }
 
   return facts
 }
 
 /**
- * 把技术栈事实渲染为 stack.md 的 SUMMARY 块行
+ * 渲染「环境与配置」单元格
+ *
+ * 字段级措辞分三档（维度行输出时字段不得静默消失）：
+ *   - 字面量命中 → 原值（envDir=env / 代理 /live/ / outDir=dist）
+ *   - 字段未配置 → 「未配置（+ 构建器默认值）」——「没配置」是事实，不是「解析失败」
+ *   - 有值但解析不了（表达式 sourcemap: !isProd / proxy 引外部变量 / legacy 条件挂载）
+ *     → 「未能静态解析（<原因/片段>）」
+ * 无构建器配置文件但维度有内容（--mode / env 示例键）时，三个字段统一写
+ * 「未能静态解析（无 vite/webpack 配置）」—— 不确定 ≠ 没配置。
+ *
+ * @param {Object} env - discoverEnvConfig() 的返回值
+ * @returns {string} 单元格文案（` · ` 连接的字段串）
+ */
+function formatEnvCell (env) {
+  const parts = []
+  if (env.configFile) {
+    parts.push(env.envDir ? `envDir=${env.envDir}` : 'envDir=未配置（默认项目根）')
+    if (env.proxyPrefixes.length) {
+      parts.push(`代理 ${env.proxyPrefixes.join(' ')}`)
+    } else if (!env.unparsed.some(u => u.field === '代理')) {
+      // proxy 归入 unparsed（引外部变量等）时不叠加「代理=未配置」（假事实）
+      parts.push('代理=未配置')
+    }
+    parts.push(env.outDir ? `outDir=${env.outDir}` : 'outDir=未配置（默认 dist）')
+    if (env.sourcemap) parts.push(`sourcemap=${env.sourcemap}`)
+  } else {
+    parts.push('envDir=未能静态解析（无 vite/webpack 配置）')
+    parts.push('代理=未能静态解析（无 vite/webpack 配置）')
+    parts.push('outDir=未能静态解析（无 vite/webpack 配置）')
+  }
+  for (const u of env.unparsed) parts.push(`${u.field}: 未能静态解析（${u.snippet}）`)
+  if (env.modes.length) parts.push(`mode: ${env.modes.join('/')}`)
+  if (env.envExampleKeys.length) parts.push(`env 示例键: ${env.envExampleKeys.join(' ')}`)
+  return parts.join(' · ')
+}
+
+/**
+ * 把技术栈事实渲染为 stack.md 的 SUMMARY 块（表格「类别 / 事实 / 证据」）
+ *
+ * 每个维度的缺失都必须显式成行（措辞唯一信源 STACK_MISSING_TEXT，missing[] 只存维度 key）；
+ * **SUMMARY 不写生成时间** —— 日期每天变会让「无漂移不落盘」的幂等失效
+ * （连续两次 refresh 必产生 diff），新鲜度由 meta.yaml 的 freshness 口径承载。
+ *
  * @param {Object} stack - discoverTechStack() 的返回值
- * @returns {string[]} SUMMARY 行（每行一个事实类别）
+ * @returns {string[]} SUMMARY 行（Markdown 表格行）
+ *
+ * **跨模块耦合（勿单独改文案）**：读侧 `scripts/lib/kb-profile.js` 的
+ * `compressStackSummary` 靠类别标签「生产依赖 / 开发依赖」丢弃依赖明细行 ——
+ * 本函数的表格类别标签改文案时必须同步 kb-profile.js（方案 §4.2 有意重复，不新增共享模块）。
  */
 function formatStackSummary (stack) {
-  const lines = []
-  if (stack.runtime.length) lines.push(`- 语言/运行时: ${stack.runtime.join('; ')}`)
-  if (stack.frameworks.length) lines.push(`- 框架: ${stack.frameworks.join('; ')}`)
-  if (stack.packageManager) lines.push(`- 包管理器: ${stack.packageManager}`)
-  if (stack.tools.length) lines.push(`- 工具链: ${stack.tools.join('; ')}`)
-  if (stack.commands.length) lines.push(`- 关键命令: ${stack.commands.join(' | ')}`)
-  if (stack.aliases.length) lines.push(`- 路径别名: ${stack.aliases.join('; ')}`)
-  if (lines.length === 0) {
-    lines.push('- 未能从项目文件中静态抽取到技术栈事实（无 package.json / go.mod / pyproject.toml / pom.xml）')
-  }
+  const evi = stack.evidence || {}
+  const row = (cat, fact, evidence) => `| ${cat} | ${escapeCell(fact)} | ${evidence || '—'} |`
+  // 缺失维度渲染 STACK_MISSING_TEXT 的显式措辞，证据列无命中时为 —
+  const miss = (key) => STACK_MISSING_TEXT[key] || '未声明'
+  const has = (key) => !stack.missing.includes(key)
+  const lines = [
+    '| 类别 | 事实 | 证据 |',
+    '|------|------|------|'
+  ]
+  lines.push(row('语言 / 模块', has('language') ? stack.language : miss('language'), evi.language))
+  lines.push(row('运行时', has('runtime') ? stack.runtime.join(' · ') : miss('runtime'), evi.runtime))
+  lines.push(row('包管理器', has('pkgManager') ? stack.pkgManager : miss('pkgManager'), evi.pkgManager))
+  // 样式 / 生产 / 开发依赖是 JS 生态维度（无 package.json 的非 JS 项目不适用，不渲染空行）
+  if (evi.styles) lines.push(row('样式', has('styles') ? stack.styles.join(' · ') : miss('styles'), evi.styles))
+  if (evi.prodDeps) lines.push(row('生产依赖', has('prodDeps') ? stack.prodDeps.join(' · ') : miss('prodDeps'), evi.prodDeps))
+  if (evi.devDeps) lines.push(row('开发依赖', has('devDeps') ? stack.devDeps.join(' · ') : miss('devDeps'), evi.devDeps))
+  if (stack.optionalDeps.length) lines.push(row('可选依赖', stack.optionalDeps.join(' · '), evi.optionalDeps))
+  if (evi.commands) lines.push(row('命令（原文）', has('commands') ? stack.commands.join(' · ') : miss('commands'), evi.commands))
+  lines.push(row('环境与配置', has('env') ? formatEnvCell(stack.env) : miss('env'), evi.env))
+  lines.push(row('兼容目标', has('targets') ? stack.targets : miss('targets'), evi.targets))
+  // 路径别名的证据从各别名串自带的 (来源文件) 后缀归并
+  const aliasEvi = [...new Set(stack.aliases.map(a => (a.match(/\(([^)]+)\)\s*$/) || [])[1]).filter(Boolean))].join(' · ')
+  lines.push(row('路径别名', has('aliases') ? stack.aliases.join(' · ') : miss('aliases'), aliasEvi))
   return lines
+}
+
+// ─── ROLES 判断层（AI 写、脚本校验不重写，方案 §4.1 / §5.3） ────
+
+/**
+ * ROLES 块默认骨架（2 行角色占位 + 必须/禁止/待确认 5 条 [TODO]，首次生成 / 旧库迁移时填入）
+ *
+ * **跨模块耦合（勿单独改文案）**：读侧 `scripts/lib/kb-profile.js` 的
+ * `isRolesEffective` 靠表头 `| 角色 |` 锚定表格结构行、靠 `[TODO`/`<TODO` 占位判定骨架，
+ * `orderRolesForInjection` 靠行首 `- 必须：` / `- 禁止：` / `- 待确认：`（中文全角冒号）
+ * 做注入优先级重排 —— 本骨架的表头 / 清单行前缀 / 占位形态改文案时必须同步 kb-profile.js。
+ */
+const ROLES_SKELETON = [
+  '| 角色 | 选型 | 依据 |',
+  '|------|------|------|',
+  '| [TODO: 角色] | [TODO: 依赖与版本] | [TODO: 文件 标识符] |',
+  '| [TODO: 角色] | [TODO: 依赖与版本] | [TODO: 文件 标识符] |',
+  '',
+  '- 必须：[TODO]',
+  '- 必须：[TODO]',
+  '- 禁止：[TODO]',
+  '- 禁止：[TODO]',
+  '- 待确认：[TODO]'
+].join('\n')
+
+/**
+ * 抽出既有 stack.md 的 ROLES 块正文（AI 判断层，存在即保留）
+ *
+ * 与 kb-profile.js 的 extractRolesBlock 是**有意的重复**（skill 自包含要求，
+ * 见 MARK_* 处的同步提醒）：文案必须逐字一致，改动时交叉引用方案 §4.2。
+ *
+ * @param {string|null} content - 既有 stack.md 内容
+ * @returns {string|null} 块正文；无块返回 null
+ */
+function extractRolesBlock (content) {
+  if (content == null) return null
+  const m = content.match(/<!-- ROLES:START -->\r?\n([\s\S]*?)<!-- ROLES:END -->/)
+  return m ? m[1].replace(/\r?\n$/, '') : null
+}
+
+/**
+ * 生成 / 保留 stack.md 的 ROLES 块（存在即原样保留，骨架只在缺失时生成）
+ *
+ * 为什么存在即保留：ROLES 是 AI 判断层，脚本重写会冲掉 AI 刚填的角色映射；
+ * 校验（validateRoles）只出 warning，不改内容。
+ *
+ * **跨模块耦合（勿单独改文案）**：骨架形态（表头 / `- 必须：` 等清单行 / `[TODO]` 占位）
+ * 与读侧 `scripts/lib/kb-profile.js` 的 `isRolesEffective` / `orderRolesForInjection`
+ * 耦合，改文案需同步 kb-profile.js（见 ROLES_SKELETON 处的详细说明）。
+ *
+ * @param {string|null} oldContent - 既有 stack.md 内容
+ * @returns {string} ROLES 块正文
+ */
+function buildRolesBlock (oldContent) {
+  const existing = extractRolesBlock(oldContent)
+  return existing != null ? existing : ROLES_SKELETON
+}
+
+/**
+ * 校验单条 ROLES「依据」（支持含空格路径，不无脑按首个空格切分）
+ *
+ * 匹配顺序：① 整串先当路径试（存在即通过 —— Windows 含空格路径常见）；
+ * ② 失败再按**最后一个**空格切 `<文件> <标识符>`（保留文件名完整性）；
+ * ③ 绝对路径不做切分（切了必假）。
+ * @param {string} p - 单条依据原文（已 trim）
+ * @returns {string|null} 校验失败的 issue 文案；通过返回 null
+ */
+function checkRoleEvidence (p) {
+  const lastSp = p.lastIndexOf(' ')
+  // 单 token 或绝对路径：整串当路径
+  if (lastSp === -1 || path.isAbsolute(p)) {
+    const abs = path.isAbsolute(p) ? p : path.join(PROJECT_ROOT, p)
+    return fs.existsSync(abs) ? null : `依据目录不存在: ${p}`
+  }
+  // 先整串当相对路径试（含空格路径），存在即通过
+  if (fs.existsSync(path.join(PROJECT_ROOT, p))) return null
+  // 再按最后一个空格切 `<文件> <标识符>`，校验文件存在且全文含标识符
+  const file = p.slice(0, lastSp).trim()
+  const ident = p.slice(lastSp + 1).trim()
+  const text = safeRead(path.join(PROJECT_ROOT, file))
+  if (text == null || !text.includes(ident)) return `依据未在文件中找到: ${p}`
+  return null
+}
+
+/**
+ * 校验 ROLES 块的判断是否锚定在文件事实上（方案 §5.3，只 warning 不阻断）
+ *
+ * 六条规则：
+ *   ① 角色表「选型」列 / 必须/禁止行里出现的依赖名必须存在于依赖集
+ *     （大小写不敏感、可省版本；精确匹配为主，另允许两种**受控**宽松 ——
+ *      token 是依赖名的段（以 - 或 / 分隔，auto-import ↔ unplugin-auto-import）、
+ *      scoped 包省略 scope（core ↔ @vueuse/core））
+ *   ② 「依据」形如 `<文件> <标识符>` → 文件存在且全文含该标识符
+ *   ③ 「依据」是目录路径 → 目录存在
+ *   ④ 必须 / 禁止条数为 0
+ *   ⑤ 仍有 `<TODO>` 占位（非失败，供 SKILL 提示补写）
+ *   ⑥ ROLES 块缺失（旧库提示跑 --refresh-profile）
+ *
+ * 前三条是「AI 写、AI 读」自证循环的**唯一独立锚点**：ROLES 的每条判断都要能
+ * 指到一个真实存在的依赖 / 文件 / 标识符 / 目录。校验失败不阻断（warning + JSON 字段）。
+ *
+ * @param {string} stackDocContent - 构建后的完整 stack.md 内容
+ * @param {string[]} depNames - 当前依赖全集（package.json 四段 + requirements / pom）
+ * @returns {{issues: string[], stale: string[]}} issues 为 warning 文案；
+ *   stale 为 ROLES 引用但已不在依赖集的依赖名（--refresh-profile 的 staleRoles 数据源）
+ */
+function validateRoles (stackDocContent, depNames) {
+  const issues = []
+  const stale = []
+  const block = extractRolesBlock(stackDocContent)
+  if (block == null) {
+    issues.push('未生成 ROLES 块（旧库请跑 --refresh-profile）')
+    return { issues, stale }
+  }
+  const depSet = new Set(depNames.map(d => String(d).toLowerCase()))
+  // 依赖「存在」的判定（精确匹配依赖名，宽松只保留两种受控形态 ——
+  // 子串匹配会把 preact 当成 react 存在的证据，让漏报蒙混过关）：
+  //   ① token 出现在依赖名的段边界上（以 - 或 / 分隔，如 auto-import ↔ unplugin-auto-import）
+  //   ② scoped 包省略 scope（@vueuse/core ↔ core）
+  const atBoundary = (d, s) => {
+    if (d === s) return true
+    let i = d.indexOf(s)
+    while (i !== -1) {
+      const beforeOk = i === 0 || d[i - 1] === '-' || d[i - 1] === '/'
+      const after = i + s.length
+      const afterOk = after === d.length || d[after] === '-' || d[after] === '/'
+      if (beforeOk && afterOk) return true
+      i = d.indexOf(s, i + 1)
+    }
+    return false
+  }
+  const depExists = (t) => {
+    const s = t.toLowerCase()
+    if (depSet.has(s)) return true
+    // token 自身是 scoped 名时，也用其裸名试（@vueuse/core ↔ 依赖集里的 core）
+    const bare = s.startsWith('@') && s.includes('/') ? s.slice(s.indexOf('/') + 1) : null
+    if (bare && depSet.has(bare)) return true
+    for (const d of depSet) {
+      if (atBoundary(d, s)) return true
+      if (bare && atBoundary(d, bare)) return true
+    }
+    return false
+  }
+  // 路径 / 文件形态的 token 不算依赖引用（src/api、vite.config.js 等）
+  const looksLikePath = (t) => t.includes('\\') ||
+    /^(\.{1,2}\/|src\/|tests?\/|node_modules\/)/.test(t) ||
+    /\.(js|ts|mjs|cjs|jsx|tsx|vue|json|ya?ml|md)$/.test(t)
+  const checkToken = (token) => {
+    if (/^todo$/i.test(token)) return
+    if (token.length < 2 || looksLikePath(token) || depExists(token)) return
+    issues.push(`引用了不存在的依赖: ${token}`)
+    if (!stale.includes(token)) stale.push(token)
+  }
+
+  // ① 角色表：选型列的依赖名 + 依据列的「文件 + 标识符」/ 目录路径
+  for (const raw of block.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line.startsWith('|')) continue
+    const cells = line.slice(1, -1).split('|').map(c => c.trim())
+    if (cells.length < 3 || cells[0] === '角色' || /^-{2,}$/.test(cells[0])) continue
+    // 选型列含 TODO 占位时是骨架行，不做依赖校验
+    if (!cells[1].includes('TODO')) {
+      for (const m of cells[1].matchAll(/[a-z@][a-z0-9@/._-]*/gi)) checkToken(m[0])
+    }
+    // 依据列：`<文件> <标识符>`、目录路径或含空格路径；多依据用 ;/； 分隔逐一校验
+    const evidence = cells[2]
+    if (!evidence || evidence.includes('TODO')) continue
+    for (const part of evidence.split(/[;；]/)) {
+      const p = part.trim()
+      if (!p || p.includes('TODO')) continue
+      const issue = checkRoleEvidence(p)
+      if (issue) issues.push(issue)
+    }
+  }
+  // ② 必须/禁止行：反引号项 + 连字符/scoped 形态的裸依赖名
+  let mustForbidCount = 0
+  for (const raw of block.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!/^-\s*(?:必须|禁止)\s*[:：]/.test(line)) continue
+    mustForbidCount++
+    const candidates = [...line.matchAll(/`([^`]+)`/g)].map(m => m[1].trim())
+    for (const m of line.matchAll(/@[a-z0-9-]+\/[a-z0-9._-]+|[a-z][a-z0-9]*(?:-[a-z0-9._]+)+/gi)) candidates.push(m[0])
+    for (const c of candidates) checkToken(c)
+  }
+  if (mustForbidCount === 0) issues.push('未填写必须/禁止清单')
+  // ③ TODO 占位计数（非失败，供 SKILL Step 3.5 提示补写）；兼容 `[TODO]` 与 `<TODO>` 两种占位
+  const todoCount = (block.match(/\[TODO[^\]]*\]|<TODO[^>]*>/g) || []).length
+  if (todoCount > 0) issues.push(`仍有 ${todoCount} 处 TODO 未填`)
+  return { issues, stale }
+}
+
+/**
+ * 汇总当前项目的依赖全集（validateRoles 的依赖集数据源）
+ *
+ * @returns {string[]} 依赖名（package.json 四段 + requirements.txt + pom.xml，
+ *   与 prodDeps 的口径一致 —— 非 JS 生态也进依赖集，供 ROLES 校验引用）
+ */
+function collectAllDepNames () {
+  const pkg = readJson(path.join(PROJECT_ROOT, 'package.json'))
+  const names = []
+  if (pkg) {
+    for (const key of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+      for (const n of Object.keys(pkg[key] || {})) names.push(n)
+    }
+  }
+  for (const line of extractRequirementDeps()) {
+    const name = line.split(/\s+/)[0]
+    if (name) names.push(name)
+  }
+  for (const art of extractPomDeps()) names.push(art)
+  return names
 }
 
 // ─── 规范来源扫描 + 规则抽取 ──────────────────────────────────
@@ -563,7 +1165,7 @@ function eslintRuleValue (val) {
 }
 
 /**
- * 从 JSON 形式的配置中抽取跟踪的规则键（R4：只解析 JSON）
+ * 从 JSON 形式的配置中抽取跟踪的规则键（只解析 JSON）
  * @param {'eslint'|'oxlint'|'prettier'|'tsconfig'|'biome'} kind - 配置家族
  * @param {Object} cfg - 已解析的配置对象
  * @param {string} displayPath - 展示用来源名（进 rules 的 source 字段）
@@ -635,7 +1237,7 @@ function extractRuleBlocks (text) {
 }
 
 /**
- * 对 JS 形式的配置文件抽取两项确定性事实（R4，规则值无法静态求值）
+ * 对 JS 形式的配置文件抽取两项确定性事实（规则值无法静态求值）
  *   1. 引用了哪个共享基座（require/import 的配置包名）
  *   2. 显式关闭了哪些规则（只在 rules: {...} 块内匹配，'off' / 0 语义无歧义）
  *
@@ -649,7 +1251,7 @@ function extractJsConfigFacts (absPath) {
   const facts = { bases: [], disabled: [] }
   const raw = safeRead(absPath)
   if (raw == null) return facts
-  // new-02：先剥行级注释再扫描 —— 否则被注释掉的 `// rules: { 'x': 'off' }`
+  // 先剥行级注释再扫描 —— 否则被注释掉的 `// rules: { 'x': 'off' }`
   // 会被当成生效的显式关闭规则（假事实）
   const text = stripLineComments(raw)
   // require('x') / import ... from 'x' → 候选共享基座
@@ -754,7 +1356,7 @@ function discoverConventionSources () {
         addRules(rs)
         add(name, family.type, 'project', labelExtracted(rs, cfg != null))
       }
-      break // 同族只取第一个命中的配置文件（与 v2 行为一致）
+      break // 同族只取第一个命中的配置文件（保持既有行为）
     }
   }
 
@@ -958,14 +1560,14 @@ function extractCustomBlocks (content) {
 }
 
 /**
- * 旧版无标记文件整体迁移进 CUSTOM 区时的提示文案（new-07：按文件类型区分）
+ * 旧版无标记文件整体迁移进 CUSTOM 区时的提示文案（按文件类型区分）
  * conventions 有「旧规范来源表/旧摘要」的第二信源问题要点名；overview / stack / README
  * 没有这些东西，用通用措辞（CUSTOM 之外的正文会被脚本重写）。
  */
 const LEGACY_NOTES = {
-  conventions: '> 以下为 kb-init v3 之前生成的既有内容，整体迁移保留：\n' +
+  conventions: '> 以下为旧版 kb-init 生成的既有内容，整体迁移保留：\n' +
     '> 注意：其中的旧「规范来源」表 / 旧摘要与新 SUMMARY/SOURCES 块并存会形成第二信源，请删除或改写。\n',
-  default: '> 以下为 kb-init v3 之前生成的既有内容，整体迁移保留：\n' +
+  default: '> 以下为旧版 kb-init 生成的既有内容，整体迁移保留：\n' +
     '> 注意：CUSTOM 区之外的正文在重跑时会被脚本重写，手工内容请放入 CUSTOM 区维护。\n'
 }
 
@@ -975,14 +1577,14 @@ const LEGACY_NOTES = {
  * @param {string|null} content - 既有文件内容
  * @param {string} defaultCustom - 默认 CUSTOM 骨架内容
  * @param {string} [kind] - 文件类型（'conventions' | 'overview' | 'stack' | 'readme'），
- *   决定旧版迁移提示文案（new-07）
+ *   决定旧版迁移提示文案
  * @returns {string} CUSTOM 区内容
  */
 function extractCustomOrDefault (content, defaultCustom, kind) {
   const blocks = extractCustomBlocks(content)
   if (blocks.length > 0) return blocks.join('\n\n')
   if (content != null) {
-    // v3 之前的 AI 生成文件没有区块标记：剥掉一级标题后整体迁移进 CUSTOM 区
+    // 无区块标记的早期 AI 生成文件：剥掉一级标题后整体迁移进 CUSTOM 区
     const body = content.replace(/^#[^\n]*\n/, '').trim()
     if (body) return (LEGACY_NOTES[kind] || LEGACY_NOTES.default) + '\n' + body
   }
@@ -990,20 +1592,24 @@ function extractCustomOrDefault (content, defaultCustom, kind) {
 }
 
 /**
- * 抽掉所有区块标记块后的正文（new-03：检测 CUSTOM 之外的手工正文是否会被重写）
+ * 抽掉所有区块标记块后的正文（用于检测 CUSTOM 之外的手工正文是否会被重写）
+ *
+ * 正则里的块名白名单是**硬编码**（方案 §4.2 第 2 类同步位置）：新增块名（如
+ * ROLES）必须同步补进本正则，否则新块会被当成「块外正文」→ outsideBodyChanged
+ * 误报「CUSTOM 区之外存在正文」warning（首次生成 / 旧库迁移时必现）。
  * @param {string|null} content - 文档内容
  * @returns {string} 去块后的正文
  */
 function stripAllBlocks (content) {
   if (content == null) return ''
-  return content.replace(/<!-- (SUMMARY|SOURCES|DOMAINS|CUSTOM):START -->\r?\n?[\s\S]*?<!-- \1:END -->\r?\n?/g, '')
+  return content.replace(/<!-- (SUMMARY|SOURCES|DOMAINS|CUSTOM|ROLES):START -->\r?\n?[\s\S]*?<!-- \1:END -->\r?\n?/g, '')
 }
 
 /**
- * 判断旧文件在「脚本块与 CUSTOM 之外」是否有会被重写的正文（new-03）
+ * 判断旧文件在「脚本块与 CUSTOM 之外」是否有会被重写的正文
  *
  * 归一化 CRLF 与空白后对比新旧去块正文。只提示不保内容：把任意正文塞进 CUSTOM
- * 会产生第二信源（脚本块照样会重写自己的区域）。v2 无标记旧文件整体迁移进 CUSTOM
+ * 会产生第二信源（脚本块照样会重写自己的区域）。无标记旧文件整体迁移进 CUSTOM
  * 时也会命中本检测 —— 提示语义一致（引导用户把手工内容放进 CUSTOM 区）。
  * @param {string|null} oldContent - 旧内容
  * @param {string} newContent - 新构建内容
@@ -1076,7 +1682,7 @@ const CONVENTIONS_CUSTOM_DEFAULT = [
 ].join('\n')
 
 /**
- * 构建顶层 overview.md（R7：脚本生成骨架，域列按真实目录产出，关键词列留给 AI）
+ * 构建顶层 overview.md（脚本生成骨架，域列按真实目录产出，关键词列留给 AI）
  * @param {string|null} pkgName - package.json#name（取不到为 null）
  * @param {string[]} domains - 域 id 列表
  * @param {string|null} oldContent - 既有 overview.md 内容（重跑时迁移 CUSTOM 与关键词列）
@@ -1115,9 +1721,15 @@ function buildOverviewDoc (pkgName, domains, oldContent) {
 }
 
 /**
- * 构建 common/stack.md（SUMMARY 块 = 技术栈事实，CUSTOM 区 = 选型解释）
+ * 构建 common/stack.md（三层：SUMMARY 值层 / ROLES 判断层 / CUSTOM 解释层）
+ *
+ * - SUMMARY：脚本单写（重跑与 --refresh-profile 时重写），值事实 + 证据列
+ * - ROLES：AI 维护（角色映射 / 必须 / 禁止 / 待确认）—— buildRolesBlock 存在即保留，
+ *   缺失时生成骨架；脚本只校验（validateRoles）不重写
+ * - CUSTOM：仍走 extractCustomOrDefault（「存在即保留」语义不变）
+ *
  * @param {Object} stack - discoverTechStack() 的返回值
- * @param {string|null} oldContent - 既有 stack.md 内容（CUSTOM 迁移保留）
+ * @param {string|null} oldContent - 既有 stack.md 内容（ROLES 与 CUSTOM 迁移保留）
  * @returns {string} 完整文档内容
  */
 function buildStackDoc (stack, oldContent) {
@@ -1125,12 +1737,18 @@ function buildStackDoc (stack, oldContent) {
     '# 技术栈',
     '',
     '> SUMMARY 块由 kb-init 脚本单写（重跑与 --refresh-profile 时重写），请勿手工修改；',
-    '> 事实行均为脚本原样抽取（版本 range、命令原文、配置值），不含判断性内容。',
+    '> 事实行均为脚本原样抽取（版本 range、命令原文、配置值），不含判断性内容；',
+    '> 缺失维度显式标注（未声明 / 未能静态解析），不代表项目未使用。',
+    '> ROLES 块由 AI 维护（角色映射 / 必须 / 禁止 / 待确认，依据必须可查），脚本只校验不重写。',
     '> 选型原因、不可动约束等解释写在 CUSTOM 区。',
     '',
     MARK_SUMMARY[0],
     ...formatStackSummary(stack),
     MARK_SUMMARY[1],
+    '',
+    MARK_ROLES[0],
+    buildRolesBlock(oldContent),
+    MARK_ROLES[1],
     '',
     '## 详细说明',
     '',
@@ -1177,7 +1795,7 @@ function buildConventionsDoc (rules, sources, oldContent) {
 }
 
 /**
- * 计算 meta.yaml 域项的 path 字段（new-01 裁决：**KB 相对路径**）
+ * 计算 meta.yaml 域项的 path 字段（**KB 相对路径**）
  *
  * 既有消费方都按 KB 相对解析：gen-docs.cjs 用 `path.join(KB_ROOT, domain.path, 'custom')`
  * 探测手工文档，kb-update / gen-project-docs 的 SKILL 约定同。源码位置不丢信息：
@@ -1218,7 +1836,7 @@ function buildMetaYaml (domains) {
 }
 
 /**
- * meta.yaml 生成 / 追加式合并（M-01：新增业务域要能补进 meta.yaml）
+ * meta.yaml 生成 / 追加式合并（新增业务域要能补进 meta.yaml）
  *
  * - 文件不存在 → 生成完整骨架（git.hash + 全部域）
  * - 文件已存在 → 只为「本次扫描新出现、文件里还没有」的域追加 domains 项；
@@ -1226,7 +1844,7 @@ function buildMetaYaml (domains) {
  *   旧库即使还是源码相对 path 也交由 gen-docs 兼容，不改写）
  *
  * 追加位置用与 kb-update.cjs 同款的行级正则定位 domains 块末尾，保证追加结果仍可被消费方解析。
- * 判重用宽松缩进（new-05：`^\s*- id:`），旧 meta 的 4 空格缩进也不会重复追加同 id。
+ * 判重用宽松缩进（`^\s*- id:`），旧 meta 的 4 空格缩进也不会重复追加同 id。
  * @param {string} metaPath - meta.yaml 路径
  * @param {string[]} domains - 本次扫描的域 id 列表
  * @returns {{content: string, old: string|null, addedIds: string[]}}
@@ -1237,7 +1855,7 @@ function mergeMetaYaml (metaPath, domains) {
   if (old == null) {
     return { content: buildMetaYaml(domains), old: null, addedIds: [...domains] }
   }
-  // 读出已有域 id（new-05：宽松缩进判重，旧库 4 空格缩进也不重复追加）
+  // 读出已有域 id（宽松缩进判重，旧库 4 空格缩进也不重复追加）
   const existingIds = new Set()
   const idRe = /^\s*- id:\s*"([^"]+)"/gm
   let m
@@ -1267,7 +1885,7 @@ function mergeMetaYaml (metaPath, domains) {
 // ─── --refresh-profile 子命令 ──────────────────────────────────
 
 /**
- * 探测已初始化的知识库根（m-10：判定 marker = meta.yaml，与消费侧 kb-profile / prompt 注入口径一致）
+ * 探测已初始化的知识库根（判定 marker = meta.yaml，与消费侧 kb-profile / prompt 注入口径一致）
  *
  * 扁平布局优先，再扫一层端层目录；多候选都含 meta.yaml 时按 kb-update 同款打分择优
  * （含 business/ +2、含 overview.md +1）。缺 .profile.yaml 但有 meta.yaml 照常判定为已初始化。
@@ -1331,15 +1949,15 @@ function diffLineSets (oldLines, newLines) {
  * stdout 仅输出最终 JSON（人类可读日志走 stderr，消费方可直接 JSON.parse(stdout)）：
  *
  *   成功:           { changed: [{ file, removed, added }], unchanged: [file] }
- *   缺 .profile.yaml: 同上 + warnings: ["缺少 .profile.yaml，已按 meta.yaml 判定并刷新"]（m-10）
- *   写入失败:       同上 + errors: ["写入失败: <file>: <msg>"]，退出码 1（m-01）
+ *   缺 .profile.yaml: 同上 + warnings: ["缺少 .profile.yaml，已按 meta.yaml 判定并刷新"]
+ *   写入失败:       同上 + errors: ["写入失败: <file>: <msg>"]，退出码 1
  *   未初始化:       { error: "..." }，退出码 1
  *
- * 退出码用 process.exitCode（不 process.exit）：管道下 exit 会截断未 flush 的 stdout JSON（m-14）
+ * 退出码用 process.exitCode（不 process.exit）：管道下 exit 会截断未 flush 的 stdout JSON
  * @returns {void}
  */
 function runRefreshProfile () {
-  console.error('kb-init v3 --refresh-profile — 重抽技术栈与编码规范，块级合并 + 漂移回报')
+  console.error('kb-init --refresh-profile — 重抽技术栈与编码规范，块级合并 + 漂移回报')
   const warnings = []
   const { kbRoot, hasProfile } = findKbRootByMeta()
   if (!kbRoot) {
@@ -1348,7 +1966,7 @@ function runRefreshProfile () {
     process.exitCode = 1
     return
   }
-  // m-10：判定 marker 是 meta.yaml（与消费侧一致）；.profile.yaml 缺失只 warning，不阻断
+  // 判定 marker 是 meta.yaml（与消费侧一致）；.profile.yaml 缺失只 warning，不阻断
   if (!hasProfile) {
     const msg = '缺少 .profile.yaml，已按 meta.yaml 判定并刷新'
     warnings.push(msg)
@@ -1358,6 +1976,8 @@ function runRefreshProfile () {
 
   const stack = discoverTechStack()
   const { sources, rules } = discoverConventionSources()
+  // ROLES 校验的依赖全集（package.json 四段 + requirements / pom）
+  const depNames = collectAllDepNames()
 
   const targets = [
     { file: 'common/stack.md', abs: path.join(kbRoot, 'common', 'stack.md'), blocks: ['SUMMARY'], build: old => buildStackDoc(stack, old) },
@@ -1367,9 +1987,12 @@ function runRefreshProfile () {
   const changed = []
   const unchanged = []
   const writeErrors = []
+  // stack.md 构建后的完整内容（写入失败时也用于 ROLES 校验）
+  let stackBuiltContent = null
   for (const t of targets) {
     const oldContent = safeRead(t.abs)
     const newContent = t.build(oldContent)
+    if (t.file === 'common/stack.md') stackBuiltContent = newContent
     // 多个 CUSTOM 块：全部拼接保留（extractCustomOrDefault 已处理），另出 warning 请人工确认
     if (extractCustomBlocks(oldContent).length > 1) {
       const msg = `${t.file} 含多个 CUSTOM 区，已全部拼接保留，请人工确认合并结果`
@@ -1388,14 +2011,14 @@ function runRefreshProfile () {
     }
     // 内容有变化才落盘（避免无漂移时产生 git 噪音）
     if (oldContent === newContent) continue
-    // new-03：块外正文会被重写时出 warning（不静默丢弃、不塞进 CUSTOM 避免第二信源）
+    // 块外正文会被重写时出 warning（不静默丢弃、不塞进 CUSTOM 避免第二信源）
     if (outsideBodyChanged(oldContent, newContent)) {
       const msg = `${t.file} 在 CUSTOM 区之外存在正文，重写时该部分会被脚本刷新；手工内容请放入 CUSTOM 区维护`
       warnings.push(msg)
       console.error(`[WARN] ${msg}`)
     }
     try {
-      // new-04：KB 根可能缺 common/ 目录（遗留扁平库），写盘前兜底建目录，避免 ENOENT
+      // KB 根可能缺 common/ 目录（遗留扁平库），写盘前兜底建目录，避免 ENOENT
       fs.mkdirSync(path.dirname(t.abs), { recursive: true })
       fs.writeFileSync(t.abs, newContent, 'utf-8')
     } catch (e) {
@@ -1404,8 +2027,18 @@ function runRefreshProfile () {
     }
   }
 
+  // 校验 stack.md 的 ROLES 判断层（锚点在文件事实上；只 warning 不阻断，见方案 §5.3）。
+  // stack.md 的 blocks 集合仍只放 SUMMARY —— ROLES 由 build 回调原样保留（旧新两侧一致），
+  // 纳进 diff 会把「AI 刚改完 ROLES」误报成脚本漂移
+  const rolesResult = validateRoles(stackBuiltContent || '', depNames)
   // stdout 只有这一段 JSON；errors/warnings 只在非空时携带（只增字段，不破坏成功路径的结构）
-  const result = { changed, unchanged }
+  const result = {
+    changed,
+    unchanged,
+    stackMissing: stack.missing,
+    rolesIssues: rolesResult.issues,
+    staleRoles: rolesResult.stale
+  }
   if (writeErrors.length > 0) result.errors = writeErrors
   if (warnings.length > 0) result.warnings = warnings
   console.log(JSON.stringify(result, null, 2))
@@ -1434,7 +2067,7 @@ function main () {
   const sourceRoot = inferSourceRoot(projectType)
   const domainAxis = projectType === 'frontend' ? 'business' : 'feature'
   // 前端项目带端层 frontend/，其它项目类型无端层。
-  // new-04：先探测已有 KB 根（与 refresh / 消费侧同款 meta.yaml 打分），命中则沿用 ——
+  // 先探测已有 KB 根（与 refresh / 消费侧同款 meta.yaml 打分），命中则沿用 ——
   // 「遗留扁平 KB + 新 frontend 类型」并存时不再按 projectType 硬拼出第二个根
   const { kbRoot: existingKbRoot } = findKbRootByMeta()
   const KB_ROOT = existingKbRoot || (projectType === 'frontend' ? path.join(LLM_KB_BASE, 'frontend') : LLM_KB_BASE)
@@ -1452,19 +2085,19 @@ function main () {
   let created = 0
   let skipped = 0
 
-  // R6：0 域不阻断（空项目/空库是合法场景），warning + stderr 提示手动指定类型
+  // 0 域不阻断（空项目/空库是合法场景），warning + stderr 提示手动指定类型
   if (domains.length === 0) {
     const msg = '未扫描到任何业务域（空项目/空库是合法场景，不阻断）；可用 --project-type <frontend|backend|plugin|library> 手动指定项目类型后重跑'
     warnings.push(msg)
     console.error(`[WARN] ${msg}`)
   }
 
-  console.log('kb-init v3 — 知识库初始化（项目画像 + 动态域扫描 + 技术栈与规范抽取）')
+  console.log('kb-init — 知识库初始化（项目画像 + 动态域扫描 + 技术栈与规范抽取）')
   console.log(`项目: ${PROJECT_ROOT}`)
   console.log(`画像: project_type=${projectType}, source_root=${sourceRoot}, domain_axis=${domainAxis}`)
   console.log(`识别到 ${domains.length} 个域: ${domains.join(', ') || '(空)'}`)
   console.log(`识别到 ${sources.length} 个编码规范来源: ${sources.map(s => s.path).join(', ') || '(无)'}`)
-  console.log(`技术栈事实: ${formatStackSummary(stack).length} 类\n`)
+  console.log(`技术栈事实: SUMMARY 表 ${formatStackSummary(stack).length} 行（缺失维度 ${stack.missing.length} 个）\n`)
 
   // dry-run 模式：只输出候选清单，不落盘（供 AI/用户确认后正式初始化）
   if (dryRun) {
@@ -1482,7 +2115,7 @@ function main () {
       kbRoot: toSlash(path.relative(PROJECT_ROOT, KB_ROOT))
     }, null, 2))
     console.log('\n[DRY-RUN] 未落盘。确认域清单后去掉 --dry-run 正式初始化。')
-    // 用 exitCode 而非 exit：管道下 process.exit 会截断未 flush 的 stdout JSON（m-14）
+    // 用 exitCode 而非 exit：管道下 process.exit 会截断未 flush 的 stdout JSON
     process.exitCode = 0
     return
   }
@@ -1521,22 +2154,22 @@ function main () {
     } catch (e) { errors.push(`写入失败: ${PROFILE_PATH}`) }
   } else { skipped++ }
 
-  // 5/6/7. AI 协作文档与 README：统一「总是构建 → 与旧内容比对 → 有差异才写」（M-01）
+  // 5/6/7. AI 协作文档与 README：统一「总是构建 → 与旧内容比对 → 有差异才写」
   //    文件已存在 ≠ 永不重写：否则新增业务域永远进不了 overview 的域地图与 meta.yaml。
   //    CUSTOM 区由 extractCustomOrDefault 保留、关键词列由 extractDomainKeywords 沿用，
   //    脚本块重写不会冲掉 AI / 人工内容；--force 与普通重跑在此语义一致。
-  //    README 的正文包在 CUSTOM 标记里，同样走块级合并（m-13：--force 不再整文件重置）
+  //    README 的正文包在 CUSTOM 标记里，同样走块级合并（--force 不重置整文件）
   const writeCollabDoc = (absPath, displayName, build) => {
     const oldContent = safeRead(absPath)
     const newContent = build(oldContent)
-    // 多个 CUSTOM 块：全部拼接保留（extractCustomOrDefault 已处理），另出 warning 请人工确认（m-04）
+    // 多个 CUSTOM 块：全部拼接保留（extractCustomOrDefault 已处理），另出 warning 请人工确认
     if (extractCustomBlocks(oldContent).length > 1) {
       const msg = `${displayName} 含多个 CUSTOM 区，已全部拼接保留，请人工确认合并结果`
       warnings.push(msg)
       console.error(`[WARN] ${msg}`)
     }
     if (oldContent === newContent) { skipped++; return }
-    // new-03：CUSTOM 区之外的手工正文（如 AI 手加的章节）会被脚本重写 ——
+    // CUSTOM 区之外的手工正文（如 AI 手加的章节）会被脚本重写 ——
     // 不静默丢弃、也不塞进 CUSTOM（第二信源），出 warning 指引放入 CUSTOM 区
     if (outsideBodyChanged(oldContent, newContent)) {
       const msg = `${displayName} 在 CUSTOM 区之外存在正文，重写时该部分会被脚本刷新；手工内容请放入 CUSTOM 区维护`
@@ -1562,11 +2195,16 @@ function main () {
     old => `# 通用知识\n\n<!-- CUSTOM:START -->\n${extractCustomOrDefault(old, '跨域共享的开发规范、常用库指南、技术专题。', 'readme')}\n<!-- CUSTOM:END -->\n`
   )
   writeCollabDoc(path.join(KB_ROOT, 'overview.md'), 'overview.md', old => buildOverviewDoc(pkg ? pkg.name : null, domains, old))
-  writeCollabDoc(path.join(KB_ROOT, 'common', 'stack.md'), 'common/stack.md', old => buildStackDoc(stack, old))
+  // 预构建 stack.md 内容（writeCollabDoc 与 validateRoles 用同一份，避免双份构建）；
+  // ROLES 存在即保留（buildRolesBlock），校验只出 warning（rolesIssues 供 Step 3.5 提示补写）
+  const stackAbs = path.join(KB_ROOT, 'common', 'stack.md')
+  const stackDocContent = buildStackDoc(stack, safeRead(stackAbs))
+  writeCollabDoc(stackAbs, 'common/stack.md', () => stackDocContent)
+  const rolesResult = validateRoles(stackDocContent, collectAllDepNames())
   writeCollabDoc(path.join(KB_ROOT, 'common', 'conventions.md'), 'common/conventions.md', old => buildConventionsDoc(rules, sources, old))
 
   // 8. meta.yaml：不存在时生成完整骨架；已存在时只为「本次扫描新出现的域」追加 domains 项
-  //    （M-01：已有域的 entry_files / description 属 AI，任何情况下一律不动，禁止整文件重写）
+  //    （已有域的 entry_files / description 属 AI，任何情况下一律不动，禁止整文件重写）
   const metaPath = path.join(KB_ROOT, 'meta.yaml')
   const metaMerge = mergeMetaYaml(metaPath, domains)
   if (metaMerge.content === metaMerge.old) {
@@ -1618,7 +2256,7 @@ function main () {
     }
   }
 
-  // 11. 收尾自检（R1）：只校验脚本自身负责落盘的产物；
+  // 11. 收尾自检：只校验脚本自身负责落盘的产物；
   //     缺件 = 写入失败 → 非零退出 + missing[]；不对 AI 之后填什么做事前校验
   const missing = []
   const expectedArtifacts = [
@@ -1640,7 +2278,8 @@ function main () {
   console.log(`\n完成: 创建 ${created}, 跳过 ${skipped}, 错误 ${errors.length}`)
   if (errors.length) errors.forEach(e => console.error(`  ❌ ${e}`))
 
-  // 12. 输出 JSON 供 kb-init SKILL (AI) 消费（既有字段不变，只增字段）
+  // 12. 输出 JSON 供 kb-init SKILL (AI) 消费（只增字段不破坏既有结构：
+  //     stackMissing = 缺失维度 key 清单、rolesIssues = ROLES 校验 warning）
   console.log('\n' + JSON.stringify({
     projectType,
     sourceRoot,
@@ -1650,12 +2289,14 @@ function main () {
     conventionSources: sources,
     conventionRules: rules,
     techStack: stack,
+    stackMissing: stack.missing,
+    rolesIssues: rolesResult.issues,
     templates: selectedTemplates,
     kbRoot: toSlash(path.relative(PROJECT_ROOT, KB_ROOT)),
     warnings,
     missing
   }, null, 2))
-  // 用 exitCode 而非 exit：管道下 process.exit 会截断未 flush 的 stdout JSON（m-14），
+  // 用 exitCode 而非 exit：管道下 process.exit 会截断未 flush 的 stdout JSON，
   // 让事件循环自然排空后再退出，脚本→AI 的输出契约才稳
   process.exitCode = errors.length > 0 || missing.length > 0 ? 1 : 0
 }

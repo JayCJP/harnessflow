@@ -73,7 +73,7 @@ description: "渐进式分层知识库检索。三层检索：L1 overview关键�
 | **B-技术方案** | 设计技术方案、评估改动 | `overview.md` + `pages.md` + `api.md` + `store.md` + `architecture.md` |
 | **C-接口搜索** | 查找特定 API | `api.md` → 未命中则 `search_content` |
 | **D-知识问答** | 业务概念、流程、字段含义 | `overview.md` → 按需 `architecture.md` / `pitfalls.md` / `custom/` |
-| **E-技术栈/规范问答** | 「这个库能不能用」「这种写法合规吗」 | `common/stack.md` + `common/conventions.md`（路径基于 KB root；SUMMARY 块是脚本抽的事实，CUSTOM 区是 AI/人工写的解释） |
+| **E-技术栈/规范问答** | 「这个库能不能用」「这种写法合规吗」 | `common/stack.md` + `common/conventions.md`（路径基于 KB root；SUMMARY 块是脚本抽的事实，ROLES 块是 AI 写的判断，CUSTOM 区是 AI/人工写的解释。分工：**ROLES** 回答「这个项目用什么做 X / 能不能引入 Y」，**CUSTOM** 回答「为什么选它 / 能不能升级」） |
 
 ### L4: 深度搜索（兜底）
 

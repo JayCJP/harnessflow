@@ -140,8 +140,15 @@ section('2. 前端项目完整初始化：五件套骨架 + 脚本事实 SUMMARY
 
   const stackMd = fs.readFileSync(path.join(kb, 'common', 'stack.md'), 'utf-8')
   ok('stack.md 有 SUMMARY 区块标记', stackMd.includes('<!-- SUMMARY:START -->') && stackMd.includes('<!-- SUMMARY:END -->'))
+  // v3.1：SUMMARY 从 bullet 改为「类别 / 事实 / 证据」表格，缺失维度显式
+  ok('SUMMARY 为表格形态（类别/事实/证据）', stackMd.includes('| 类别 | 事实 | 证据 |'))
+  ok('依赖进表格行（生产/开发依赖全量）', stackMd.includes('| 生产依赖 |') && stackMd.includes('| 开发依赖 |'))
+  ok('缺失维度显式（无锁文件 → 未发现锁文件）', stackMd.includes('未发现锁文件（依赖不可复现）'))
+  ok('命令带语义标注（test=vitest run（测试））', stackMd.includes('test=vitest run（测试）'))
   ok('SUMMARY 含版本 range 原样: vue ^3.4.21', stackMd.includes('vue ^3.4.21'))
   ok('SUMMARY 含命令原文: dev=vite', stackMd.includes('dev=vite'))
+  ok('stack.md 含 ROLES 骨架块（v3.1 判断层）', stackMd.includes('<!-- ROLES:START -->') &&
+    stackMd.includes('| 角色 | 选型 | 依据 |') && stackMd.includes('- 必须：[TODO]'))
   ok('stack.md 含 CUSTOM 区', stackMd.includes('<!-- CUSTOM:START -->'))
 
   const conventionsMd = fs.readFileSync(path.join(kb, 'common', 'conventions.md'), 'utf-8')
@@ -312,7 +319,10 @@ section('7. --refresh-profile：依赖变更后 changed/unchanged 与 CUSTOM 保
   let data = null
   try { data = JSON.parse(r.stdout) } catch (e) { data = null }
   ok('stdout 可直接 JSON.parse', data != null)
-  ok('JSON 顶层字段严格为 changed/unchanged', data && JSON.stringify(Object.keys(data).sort()) === JSON.stringify(['changed', 'unchanged']))
+  // v3.1：JSON 只增字段 —— changed/unchanged 仍在，另增 stackMissing/rolesIssues/staleRoles
+  ok('JSON 顶层含 changed/unchanged + v3.1 三个只增字段', data &&
+    Array.isArray(data.changed) && Array.isArray(data.unchanged) &&
+    Array.isArray(data.stackMissing) && Array.isArray(data.rolesIssues) && Array.isArray(data.staleRoles))
   const stackChange = data && data.changed.find(c => c.file === 'common/stack.md')
   ok('changed 含 common/stack.md', !!stackChange)
   ok('removed 含旧版本行 vue ^3.4.21', !!stackChange && stackChange.removed.some(l => l.includes('vue ^3.4.21')))
