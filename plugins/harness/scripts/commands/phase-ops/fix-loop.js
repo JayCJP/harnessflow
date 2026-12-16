@@ -34,7 +34,6 @@ const {
   getMaxFixRounds,
   loadRepos,
   writeStateFile,
-  DEV_PASS_TTL,
   issueDevPass
 } = require('../../lib/state')
 const trace = require('../../lib/trace')
@@ -261,8 +260,8 @@ function runFixLoop ({ storyId, state, currentPhase, ADVANCE_CMD, ARCHIVE_CMD })
   state.status = 'running'
   state.updatedAt = now.toISOString()
 
-  // 7. 重新签发 dev-pass（凭证不含文件清单 —— 文件级范围由 policy.js 在 Phase 2→3 按 git 变更审计）
-  const devPass = issueDevPass(storyId, DEV_PASS_TTL, `Fix loop round ${nextRound}/${MAX_FIX_ROUNDS} (from Phase ${sourcePhase})`)
+  // 7. 重新签发 dev-pass（凭证无时间有效期、不含文件清单 —— 文件级范围由 policy.js 在 Phase 2→3 按 git 变更审计）
+  issueDevPass(storyId, `Fix loop round ${nextRound}/${MAX_FIX_ROUNDS} (from Phase ${sourcePhase})`)
 
   // 8. 记录 trace
   trace.tracePhaseTransition(storyId, currentPhase, 2)
@@ -338,7 +337,6 @@ function runFixLoop ({ storyId, state, currentPhase, ADVANCE_CMD, ARCHIVE_CMD })
       issueCount: issues.length,
       affectedFiles,
       fixRequestPath: path.relative(PROJECT_ROOT, fixRequestPath),
-      devPassExpiresAt: devPass.expiresAt,
       spawnPrompt,
       nextSteps: [
         '1. 主 Agent 将上述 spawnPrompt 作为 Prompt Spawn 前端开发工程师 (agent 注册名: frontend-developer)',

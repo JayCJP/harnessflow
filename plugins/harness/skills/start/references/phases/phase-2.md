@@ -24,10 +24,14 @@ Phase 2→3: 脚本自动撤销（主撤销点）
 Phase 3→4: 脚本自动兜底撤销（防 fix-loop 残留，幂等）—— 进入知识库更新即关窗口
 ```
 
+凭证**无时间有效期**：文件存在即有效，开发时长不受限制。写权限由相位决定 ——
+Phase 2→3 撤销凭证（主）、Phase 3→4 兜底撤销，Phase 3+ 即便文件残留也被 hook 拦截。
+无需续签；开发期过长不会导致凭证过期。
+
 | 操作 | 命令 | 场景 |
 |------|------|------|
-| 手动续签 | `node $HARNESS/advance-phase.js <storyId> 2 --renew-pass` | 开发超过 2h，dev-pass 过期 |
 | fix-loop 重签 | 自动（`--fix-loop` 内部处理） | Phase 3 代码审查失败回退开发 |
+| rollback 重签 | 自动（`--rollback` 回退到 Phase 2 时） | 回退到开发阶段 |
 
 ## 改动范围怎么管（事后审计，不是事前拦截）
 
@@ -89,8 +93,8 @@ HARNESS_RUN_BUILD=1 node $HARNESS/advance-phase.js <storyId> 3
 
 ## 常见失败与对策
 
-- **编辑 `src/` 被 hook 拒绝**：dev-pass 只做时间与凭证校验 —— 看当前是否 Phase 2、
-  dev-pass 是否存在且未过期（2h）。开发期需要改 `files[]` 之外的文件时**不必停下**，
+- **编辑 `src/` 被 hook 拒绝**：dev-pass 只做凭证与相位校验 —— 看当前是否 Phase 2、
+  dev-pass 凭证是否存在（无时间有效期）。开发期需要改 `files[]` 之外的文件时**不必停下**，
   照常改并在 Phase 3 审查里说清必要性即可。详见 `../api/hooks.md`。
 - **lint error 卡住但问题在存量代码**：门控只 lint 变更文件；若确实是变更文件的存量问题，
   先 `--lint-fix`，剩余的手工修 —— 不要绕过门控。

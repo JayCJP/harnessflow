@@ -16,8 +16,6 @@
  * 用法:
  *   node plugins/harness/scripts/commands/advance-phase.js <storyId> <phase>
  *     推进到指定 Phase（必须等于 currentPhase + 1）
- *   node plugins/harness/scripts/commands/advance-phase.js <storyId> 2 --renew-pass
- *     Phase 2 续签 dev-pass，不推进相位
  *   node plugins/harness/scripts/commands/advance-phase.js <storyId> 3 --lint-fix
  *     Phase 2→3 时按 task-dag.json 涉及的仓库逐个执行 eslint --fix
  *   node plugins/harness/scripts/commands/advance-phase.js <storyId> <phase> --rollback
@@ -45,14 +43,13 @@
  *     主 Agent 执行本命令裁断门控并真正写入 phase
  *   - Phase 3 代码审查出现未修复 BLOCKER 时，主 Agent 执行 --fix-loop
  *     取回 spawnPrompt，交给前端开发工程师做修复
- *   - Phase 2 开发未完成但 dev-pass 已过期时，用 --renew-pass 续签，避免回退重来
  *   - 发现前一 Phase 方向错误（如任务拆解不合理）需要重做时，用 --rollback 归档中间产物并回退
  *   - 门控失败时无自动恢复通道：RECOVERY_SUGGESTIONS 里没有 autoFixable 条目，
  *     所有 blockers 都需 Agent 按 resolution 修好后重试（或 Phase 3 走 --fix-loop）
  *
  * 说明:
- *   - --renew-pass / --rollback / --fix-loop 三条分支的实现下沉在 phase-ops/ 下各自独立文件
- *     （renew-pass.js / rollback.js / fix-loop.js），本文件只做分派与出口。子模块只计算与落盘，
+ *   - --rollback / --fix-loop 两条分支的实现下沉在 phase-ops/ 下各自独立文件
+ *     （rollback.js / fix-loop.js），本文件只做分派与出口。子模块只计算与落盘，
  *     不 emit、不 process.exit —— 输出契约与 debug 留痕（source=advance-phase.js）保持单一出口。
  *   - 三层解耦后的职责划分:
  *       本文件 = Stateful Workflow (确定性状态控制，不应被自主化接管)
@@ -95,7 +92,6 @@ const {
   readJsonArtifact,
   loadRepos,
   getRepoRoot,
-  DEV_PASS_TTL,
   PHASE_SLUGS,
   PHASE_ARTIFACTS,
   getPhaseName,
@@ -112,8 +108,7 @@ const contextRefresh = require('../services/context-refresh')
 const { ADVANCE_CMD, commandPath } = require('../lib/paths')
 const { MAX_PHASE, MAIN_FLOW_END_PHASE } = require('../lib/phases')
 
-// 三个 --flag 子命令的实现（各自独立、都以 exit 收尾），主文件只做分派与出口
-const { runRenewPass } = require('./phase-ops/renew-pass')
+// 两个 --flag 子命令的实现（各自独立、都以 exit 收尾），主文件只做分派与出口
 const { runRollback } = require('./phase-ops/rollback')
 const { runFixLoop } = require('./phase-ops/fix-loop')
 
@@ -166,7 +161,6 @@ const NO_GATE_PHASES = [4, 6, 7]
 const args = process.argv.slice(2)
 let storyId = null
 let targetPhase = null
-let renewFlag = false
 let lintFixFlag = false
 let rollbackFlag = false
 let fixLoopFlag = false
@@ -184,8 +178,7 @@ const nonNumericArgs = []
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i]
-  if (arg === '--renew-pass') renewFlag = true
-  else if (arg === '--lint-fix') lintFixFlag = true
+  if (arg === '--lint-fix') lintFixFlag = true
   else if (arg === '--rollback') rollbackFlag = true
   else if (arg === '--fix-loop') fixLoopFlag = true
   else if (arg === '--skip-completion') skipMainFlowCompletion = true
@@ -205,7 +198,7 @@ if (numericArgs.length > 0) {
 
 if (!storyId || targetPhase === null) {
   emit({
-    error: '用法: node advance-phase.js <storyId> <phase> [--renew-pass] [--lint-fix] [--rollback] [--fix-loop] [--skip-completion]',
+    error: '用法: node advance-phase.js <storyId> <phase> [--lint-fix] [--rollback] [--fix-loop] [--skip-completion]',
     example: '  node advance-phase.js STORY-002 2\n  node advance-phase.js STORY-002 1 --rollback\n  node advance-phase.js STORY-002 2 --fix-loop\n  node advance-phase.js STORY-002 6 --skip-completion'
   })
   process.exit(1)
@@ -219,19 +212,6 @@ const state = readStateFile(storyId)
 if (!state || state._parseError) {
   emit({ error: state?._parseError || 'e2e-state.json 不存在', storyId })
   process.exit(1)
-}
-
-// ========================
-// Phase 2 dev-pass 续签（--renew-pass）
-// 实现见 phase-ops/renew-pass.js：targetPhase 非 2 时返回 null，继续走正常推进
-// ========================
-
-if (renewFlag) {
-  const renewed = runRenewPass({ storyId, targetPhase })
-  if (renewed) {
-    emit(renewed.output)
-    process.exit(renewed.exitCode)
-  }
 }
 
 // ========================
@@ -687,14 +667,13 @@ if (completedPhaseArtifacts && Array.isArray(completedPhaseArtifacts.artifacts))
 
 let devPass = null
 if (targetPhase === 2) {
-  devPass = issueDevPass(storyId, DEV_PASS_TTL)
+  devPass = issueDevPass(storyId)
   state.devPass = devPass.storyId + '-' + now.toISOString().slice(0, 10).replace(/-/g, '')
   trace.appendTrace(storyId, {
     type: 'dev_pass',
     phase: '2',
     result: 'issued',
-    reason: 'phase_1_to_2',
-    details: { expiresAt: devPass.expiresAt }
+    reason: 'phase_1_to_2'
   })
 }
 
@@ -837,7 +816,7 @@ const result = {
 }
 
 if (devPass) {
-  result.devPass = { expiresAt: devPass.expiresAt }
+  result.devPass = { storyId: devPass.storyId, issuedAt: devPass.issuedAt }
 }
 
 // 输出契约（v4，2026-09 收敛）: 只回「本次推进的结果」，不含任何 Spawn 信息。

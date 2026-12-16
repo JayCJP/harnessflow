@@ -43,7 +43,6 @@ node $HARNESS/dispatch.js <storyId>
 
 ```bash
 node $HARNESS/advance-phase.js <storyId> <phase>              # 推进（必须等于 currentPhase+1）
-node $HARNESS/advance-phase.js <storyId> 2 --renew-pass       # 续签 dev-pass，不推进
 node $HARNESS/advance-phase.js <storyId> 3 --lint-fix         # 按 task-dag 仓库逐个 eslint --fix
 node $HARNESS/advance-phase.js <storyId> <phase> --rollback   # 回退：归档中间产出物
 node $HARNESS/advance-phase.js <storyId> 2 --fix-loop         # 修复回路（仅 Phase 3/4 可用）

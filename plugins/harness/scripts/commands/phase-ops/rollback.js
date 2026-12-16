@@ -36,8 +36,7 @@ const {
   getPhaseName,
   issueDevPass,
   revokeDevPass,
-  writeStateFile,
-  DEV_PASS_TTL
+  writeStateFile
 } = require('../../lib/state')
 const trace = require('../../lib/trace')
 
@@ -113,7 +112,7 @@ function runRollback ({ storyId, state, currentPhase, currentPhaseName, targetPh
 
   // Phase 2 特殊处理：回退到 Phase 2 → 重新签发 dev-pass
   if (targetPhase === 2) {
-    issueDevPass(storyId, DEV_PASS_TTL)
+    issueDevPass(storyId)
     console.error('  ✓ dev-pass 已重新签发')
   } else {
     // 回退到非 Phase 2 → 撤销 dev-pass

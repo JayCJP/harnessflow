@@ -4,7 +4,7 @@
  *
  * 职责:
  *   - 单次扫描所有 Story 目录，产出 session 变更摘要（活跃工作流 / src 变更）
- *   - 清理过期 dev-pass，把 trace.jsonl 中的 Hook 拒绝事件沉淀到经验库
+ *   - 把 trace.jsonl 中的 Hook 拒绝事件沉淀到经验库
  *   - 当前激活 Story 走到终态时自动关闭 Harness 模式（harness end）
  *
  * 用法:
@@ -16,8 +16,6 @@
  *   手动调试: echo '{}' | node session-stop.js
  *
  * 使用场景:
- *   - Agent 一轮回答结束后留下过期的 dev-pass.json：
- *     不清理会留下可被 enforce-dev-pass.js 误信的过期凭证，src/ 写保护出现空窗。
  *   - 本轮触发过 Hook 拒绝（越界编辑、跳 Phase、写状态文件）：
  *     不沉淀到经验库，同样的失败模式会在下一轮、下一个 Story 反复重演，门控只能一直硬拦而无法自省。
  *   - Story 已走到最后一步但 .harness-active 未关闭：
@@ -28,10 +26,9 @@
  *     会话终止对应 `SessionEnd` 事件 —— 不要按「会话结束才跑一次」来理解本脚本的执行频率。
  *   - 功能清单:
  *       1. 单次扫描所有工作流（活跃 + 已完成），替代早期的两次扫描
- *       2. 清理过期的 dev-pass 文件
- *       3. 从 trace.jsonl 沉淀 Hook 拒绝事件到经验库
- *       4. 当前激活 Story 走到最后一步时自动结束 Harness 模式（执行 end 子命令）
- *       5. 输出 session 变更摘要
+ *       2. 从 trace.jsonl 沉淀 Hook 拒绝事件到经验库
+ *       3. 当前激活 Story 走到最后一步时自动结束 Harness 模式（执行 end 子命令）
+ *       4. 输出 session 变更摘要
  *   - 各环节独立 try/catch，单点失败不阻塞整体收尾。
  *   - autoEndHarness：终态判定走 isWorkflowTerminal（唯一信源，阈值 = MAIN_FLOW_END_PHASE，
  *     即 Git 提交阶段；云端部署为可选阶段，做没做都算结束），Phase 表增删自动适配，
@@ -122,31 +119,6 @@ function getChangedFiles () {
   const untracked = safeGit('ls-files --others --exclude-standard').split('\n').filter(Boolean)
 
   return [...new Set([...staged, ...unstaged, ...untracked])]
-}
-
-// ─── Dev-Pass 清理 ───────────────────────────────────────────────
-
-function cleanupDevPasses () {
-  if (!fs.existsSync(PLANS_DIR)) return
-
-  const dirs = listStoryDirs()
-  const now = new Date()
-  let cleaned = 0
-
-  for (const dir of dirs) {
-    const fp = path.join(PLANS_DIR, dir, 'dev-pass.json')
-    if (!fs.existsSync(fp)) continue
-    try {
-      const pass = JSON.parse(fs.readFileSync(fp, 'utf-8'))
-      if (new Date(pass.expiresAt) < now) {
-        fs.unlinkSync(fp)
-        cleaned++
-      }
-    } catch (_) {
-      try { fs.unlinkSync(fp); cleaned++ } catch (__) { /* 无法删除，放弃 */ }
-    }
-  }
-  return cleaned
 }
 
 // ─── Trace 经验沉淀 ──────────────────────────────────────────────
@@ -364,9 +336,6 @@ function main () {
   let changedFiles = []
   try { changedFiles = getChangedFiles() } catch (_) { /* 非 git 仓库 */ }
 
-  let devPassCleaned = 0
-  try { devPassCleaned = cleanupDevPasses() } catch (_) { /* 清理失败不阻塞 */ }
-
   let traceRecorded = 0
   try { traceRecorded = recordHookRejectionsFromTraces() } catch (_) {}
 
@@ -391,7 +360,6 @@ function main () {
   const parts = []
   if (active.length > 0) parts.push(`${active.length} active workflows`)
   if (completed.length > 0) parts.push(`${completed.length} completed`)
-  if (devPassCleaned > 0) parts.push(`${devPassCleaned} expired dev-pass cleaned`)
   if (traceRecorded > 0) parts.push(`${traceRecorded} trace rejections recorded`)
   parts.push(`context ${additionalContext.length} chars`)
   parts.push(`took ${elapsed}ms`)

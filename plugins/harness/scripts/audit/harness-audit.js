@@ -12,11 +12,9 @@
  *   独立执行:
  *     node plugins/harness/scripts/audit/harness-audit.js           # 人类可读报告
  *     node plugins/harness/scripts/audit/harness-audit.js --json    # 只输出 JSON，供 AI / 脚本解析
- *     node plugins/harness/scripts/audit/harness-audit.js --fix     # 自动修复（当前仅清理过期 dev-pass）
- *     flag 可组合，如 --json --fix
  *
  * 输出:
- *   - --json: { summary, issues, warnings, fixed }，其中 issues 为 BLOCKER、warnings 为 WARNING
+ *   - --json: { summary, issues, warnings }，其中 issues 为 BLOCKER、warnings 为 WARNING
  *   - 默认: 先打印 Harness 激活状态 / 活跃工作流数 / dev-pass 状态，
  *     再分段列出 BLOCKERS / WARNINGS / FIXED 及计数
  *   - 退出码: 存在 BLOCKER 时为 1，其余为 0
@@ -33,7 +31,8 @@
  *     npm run lint）。此处曾有一份 178 行的正则悬空引用扫描器 + node --check 语法体检，
  *     前者自述「启发式……仍可能误报，故一律降为 WARNING」，后者只能抓语法错误；
  *     两者覆盖能力都是 ESLint（真实 AST）的真子集，已删除，不要重新加回手写实现。
- *   - --fix 目前只清理过期的 dev-pass.json，不会改动 e2e-state.json 或任何契约文件
+ *   - 本脚本只读：不修改 e2e-state.json、契约文件或 dev-pass.json（dev-pass 无时间有效期，
+ *     旧 --fix 清理逻辑已随有效期一并删除）
  *   - 有 BLOCKER 时 exit 1，可直接用作提交前门禁或 CI 检查
  *
  * @module harness-audit
@@ -43,9 +42,8 @@ const path = require('path')
 const { PLANS_DIR, listStoryDirs, readStateFile, findActiveWorkflows, checkPhaseArtifact, checkAcceptanceCriteria, checkOpenQuestions, checkTaskDagJson, validateContractReferences, checkDevPass, detectFigmaSource, checkFigmaFrameInventory } = require('../lib/state')
 const { HARNESS_ACTIVE_FLAG } = require('../lib/artifacts')
 const args = process.argv.slice(2)
-const fixMode = args.includes('--fix')
 const jsonOnly = args.includes('--json')
-const issues = []; const warnings = []; const fixed = []
+const issues = []; const warnings = []
 const summary = {}
 
 function auditActiveStory () {
@@ -73,8 +71,6 @@ function auditDevPass () {
       const pass = JSON.parse(fs.readFileSync(pp, 'utf-8'))
       summary.devPassReason = pass.reason || '(无)'
     } catch {}
-  } else if (dp.storyId && fixMode) {
-    try { fs.unlinkSync(path.join(PLANS_DIR, dp.storyId, 'dev-pass.json')); fixed.push('已清理过期 dev-pass: ' + dp.storyId) } catch {}
   }
 }
 
@@ -156,8 +152,8 @@ function auditArtifacts () {
 function run () {
   auditActiveStory(); auditDevPass(); auditContracts(); auditDeclarationConsumption(); auditArtifacts()
   summary.auditedAt = (new Date()).toISOString()
-  summary.totalIssues = issues.length; summary.totalWarnings = warnings.length; summary.totalFixed = fixed.length
-  if (jsonOnly) { console.log(JSON.stringify({ summary, issues, warnings, fixed }, null, 2)); return }
+  summary.totalIssues = issues.length; summary.totalWarnings = warnings.length
+  if (jsonOnly) { console.log(JSON.stringify({ summary, issues, warnings }, null, 2)); return }
   console.log('')
   console.log('═══════════════════════════════════════════════════════')
   console.log('  Harness Engineering — CCHF 健康审计报告')
@@ -168,10 +164,9 @@ function run () {
   console.log('═══════════════════════════════════════════════════════')
   if (issues.length > 0) { console.log(''); console.log('BLOCKERS (' + issues.length + '):'); for (const i of issues) console.log('  [' + i.cat + '] ' + i.msg) }
   if (warnings.length > 0) { console.log(''); console.log('WARNINGS (' + warnings.length + '):'); for (const w of warnings) console.log('  [' + w.cat + '] ' + w.msg) }
-  if (fixed.length > 0) { console.log(''); console.log('FIXED (' + fixed.length + '):'); for (const f of fixed) console.log('  [ok] ' + f) }
   if (issues.length === 0 && warnings.length === 0) { console.log(''); console.log('All checks passed.') }
   console.log(''); console.log('═══════════════════════════════════════════════════════')
-  console.log('  Blockers: ' + summary.totalIssues + ' | Warnings: ' + summary.totalWarnings + ' | Fixed: ' + summary.totalFixed)
+  console.log('  Blockers: ' + summary.totalIssues + ' | Warnings: ' + summary.totalWarnings)
   console.log('═══════════════════════════════════════════════════════')
   if (issues.length > 0) process.exit(1)
 }

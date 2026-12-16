@@ -27,7 +27,8 @@
 
 ## enforce-dev-pass.js — src/ 编辑保护
 
-两重校验：dev-pass **有效性**（存在且未过期，TTL 2h）+ **Phase 校验**（必须 Phase 2）。
+两重校验：dev-pass **有效性**（凭证文件存在即可，无时间有效期）+ **Phase 校验**（必须 Phase 2；
+Phase 2→3 会撤销凭证，Phase 3+ 即便文件残留也拦截）。
 
 总开关是 `.codebuddy/plans/.harness-active`：有标记才校验，无标记直接放行
 （即 `harness-workflow.js end` 之后 `src/` 恢复自由编辑）。
@@ -42,8 +43,8 @@
 
 | 提示 | 处理 |
 |------|------|
-| 当前 Phase ≠ 2 | 不要设法绕过。走 `advance-phase.js <id> 2 --rollback` 回退到开发 |
-| dev-pass 已过期 | `advance-phase.js <id> 2 --renew-pass` |
+| 当前 Phase ≠ 2 | 不要设法绕过。走 `advance-phase.js <id> 2 --rollback` 回退到开发，凭证会重新签发 |
+| 无 dev-pass（凭证缺失） | 走 `advance-phase.js <id> 2 --rollback` 回退到开发，凭证会重新签发 |
 
 ## enforce-artifact.js — 防跳 Phase
 
@@ -63,7 +64,7 @@
 
 ## session-stop.js — 收尾清理
 
-清理过期 dev-pass + 把本次会话的 Hook 拒绝事件通过 `experience.js:recordHookFailure`
+把本次会话的 Hook 拒绝事件通过 `experience.js:recordHookFailure`
 沉淀到经验库。所以被 hook 拒绝不只是当场失败，它会变成下次的注入教训。
 
 ## trace-command.js — 命令留痕

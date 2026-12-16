@@ -125,11 +125,9 @@ const {
 } = require('./contracts')
 
 const {
-  DEV_PASS_TTL,
   issueDevPass,
   revokeDevPass,
   checkDevPass,
-  renewDevPass,
   DEFAULT_MAX_REVIEW_FIX_ROUNDS,
   getMaxFixRounds
 } = require('./dev-pass')
@@ -145,7 +143,6 @@ module.exports = {
   // 路径常量
   PROJECT_ROOT,
   PLANS_DIR,
-  DEV_PASS_TTL,
   PHASE_SLUGS,
   PHASE_NAMES,
   PHASE_ARTIFACTS,
@@ -214,7 +211,6 @@ module.exports = {
   issueDevPass,
   revokeDevPass,
   checkDevPass,
-  renewDevPass,
 
   // 修复回路配置
   DEFAULT_MAX_REVIEW_FIX_ROUNDS,

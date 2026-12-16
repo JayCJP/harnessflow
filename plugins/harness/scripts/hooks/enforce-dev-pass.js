@@ -19,7 +19,8 @@
  *   - Agent 在 Phase 2 未签发 dev-pass 时就动手改 src/（例如直接跳到写代码）：
  *     不拦截会让「先规划后编码」的流程约束失效，需求/DAG 未定稿就产生代码，后续返工面极大。
  *   - dev-pass 已随 Phase 2→3 撤销但 dev-pass.json 残留：
- *     过期凭证若仍被信任，等于任何时刻都能改 src/，整套限时写保护失效。
+ *     残留凭证若仍被信任，等于任何相位都能改 src/，写保护失效。凭证无时间有效期，
+ *     可写性完全由相位决定（见下方 currentPhase 校验）。
  *
  * 说明:
  *   - 本 Hook 是 PreToolUse 门控链的第 1 道（#2 为 enforce-artifact.js）。
@@ -110,7 +111,7 @@ runHook('PreToolUse', ctx => {
 
   // 🔴 CCHF v5: 即使 dev-pass 文件有效，也需校验当前 phase 是否仍是 Phase 2
   // dev-pass 撤销双保险：Phase 2→3（主） + Phase 3→4（兜底，进入知识库更新前）
-  // Phase 3+ 时 dev-pass 应已失效，但防止过期 dev-pass.json 残留导致非法编辑
+  // Phase 3+ 时 dev-pass 应已撤销，但防止残留的 dev-pass.json 导致非法编辑
   let currentPhase = -1
   if (devPass.storyId) {
     const state = readJson(devPass.storyId, ARTIFACT.E2E_STATE)

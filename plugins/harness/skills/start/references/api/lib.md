@@ -14,7 +14,6 @@
 | 导出 | 说明 |
 |------|------|
 | `PROJECT_ROOT` `PLANS_DIR` | 项目根 / `.codebuddy/plans` |
-| `DEV_PASS_TTL` | dev-pass 有效期（2h） |
 | `PHASE_SLUGS` `PHASE_NAMES` | 0~8 的英文 slug / 中文名，索引 8 是终态 |
 | `PHASE_ARTIFACTS` | **产出物清单唯一信源**，门控 / prompt / summary 都从此读 |
 | `PHASE_AGENTS` `getPhaseAgent(phase)` | **Phase→Agent 唯一信源**，`agent` 是注册名，`label` 仅供人读 |
@@ -65,8 +64,9 @@
 
 ### dev-pass 管理
 
-`issueDevPass` `revokeDevPass` `checkDevPass` `renewDevPass` —— 全部由
-`advance-phase.js` 自动调用，AI 无需关心时机。
+`issueDevPass` `revokeDevPass` `checkDevPass` —— 全部由
+`advance-phase.js` 自动调用，AI 无需关心时机。凭证**无时间有效期**：文件存在即有效，
+是否可写由相位决定（Phase 2→3 撤销 + Phase 3+ 拦截）。
 
 ### 范围提取与匹配（越界审计基准）
 
