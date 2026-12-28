@@ -56,7 +56,7 @@ Phase 0（需求分析师，单一上下文内完成两件事）
 
 - **调用方是需求分析师，不是主 Agent**。主 Agent 只把用户消息里的参数搬进 `story-input.json` 就结束职责，不加载本 skill、不做任何分析。
 - 这样「分析」全程发生在需求分析师的上下文内：拉取 TAPD 原始数据、代码定位的中间推理都不会因跨 Agent 传递而丢失。
-- 报告落在 Story 目录后，`prompt-builder.js` 的 `readStoryContext()` 会自动把它注入 Phase 0→8 的每个 prompt，无需任何人手动转述。
+- 报告落在 Story 目录后，`prompt-builder.js` 的 `readStoryContext()` 会自动把它注入 Phase 0~1 的 prompt，无需任何人手动转述。
 
 ## 触发条件
 
@@ -200,7 +200,7 @@ kb-query ∥ graphify  →  交叉验证  →  search_content 兜底
    | 仅 graphify 命中 | 知识库缺此模块，报告末尾建议 `kb-update` |
    | 两边冲突 | 以源码为准，标注知识库过期 |
 
-   > 知识库的 `pitfalls.md` 常直接命中同类历史 bug，graphify 的调用链常暴露「需求没提但被波及」的隐式路径 —— 两者互补，缺一路就容易定位到表象而非根因。
+   > 知识库域文档的「历史踩坑与架构决策」（旧库 `pitfalls.md`）常直接命中同类历史 bug，graphify 的调用链常暴露「需求没提但被波及」的隐式路径 —— 两者互补，缺一路就容易定位到表象而非根因。
 
 3. **源码搜索兜底**：`search_content` + `search_file`，仅当上述两路都没定位到文件时使用
 
@@ -257,8 +257,8 @@ ${CODEBUDDY_PROJECT_DIR}/.codebuddy/plans/<storyId>/bug-list.json               
 > 报告文件名使用 `get_stories_or_tasks` 返回的需求标题，非法字符替换为 `_`。
 > 后缀必须是 `_bug分析报告.md` —— `prompt-builder.js` 与门控校验都按此后缀自动发现该文件。
 >
-> `bug-list.json` 是 **fixbugs 模式的必需产出物**（Phase 0→1 门控硬校验），格式见
-> `scripts/schemas/bug-list.schema.json`。职责切分：报告给人看（复现步骤、数据流、代码定位），
+> `bug-list.json` 是 **fixbugs 模式的必需产出物**（Phase 0→1 门控硬校验），遵循
+> `scripts/lib/contracts.js` 的原生底线校验（`bugs[]` 每项含 `bugId/title/status/category`）。职责切分：报告给人看（复现步骤、数据流、代码定位），
 > 清单给程序读（状态、分类、评论证据、回写凭证）。**两边信息不能互相缺失**：报告里有的
 > 缺陷必须在清单里有一条，清单里的 `category` 必须与报告的分类章节一致。
 
@@ -366,10 +366,10 @@ ${CODEBUDDY_PROJECT_DIR}/.codebuddy/plans/<storyId>/bug-list.json               
 
 ```bash
 # 1. 首次校验状态映射（本轮只需一次）
-node ${HARNESS}/../services/tapd-writeback.js <storyId> --check-status-map '<get_workflows_status_map 的返回 JSON>'
+node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --check-status-map '<get_workflows_status_map 的返回 JSON>'
 
 # 2. 生成评论正文 —— to_backend 要写清后端服务/接口/字段/预期行为（协议契约）
-node ${HARNESS}/../services/tapd-writeback.js <storyId> --compose to_backend \
+node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --compose to_backend \
   --symptom '工单列表不显示草稿状态' \
   --frontend-checked '前端已正确透传 orderId 并按返回字段渲染' \
   --backend-service '工单服务' \
@@ -382,7 +382,7 @@ node ${HARNESS}/../services/tapd-writeback.js <storyId> --compose to_backend \
 # 3. 把上一步输出 JSON 的 text 原样作为 create_comments 的 description 发出
 
 # 4. 登记回写凭证（跨轮去重依据）
-node ${HARNESS}/../services/tapd-writeback.js <storyId> --record <bugId> --kind to_backend
+node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --record <bugId> --kind to_backend
 ```
 
 评论硬约束（脚本注释里也有）：

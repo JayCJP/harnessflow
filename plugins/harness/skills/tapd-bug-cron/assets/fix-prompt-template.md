@@ -1,6 +1,6 @@
 # 定时任务提示词模板 —— 自动修复模式
 
-> 查到缺陷后交给 `/start fixbugs` 走完整 7 Phase 流水线。分析、门控、dev-pass、验收、
+> 查到缺陷后交给 `/start fixbugs` 走完整 5 Phase 流水线。分析、门控、guard 写保护、验收、
 > TAPD 回写全部由 harness 负责，本任务不自行分析、不改代码、不建 Agent Team。
 >
 > 整段写入定时任务能力的 `prompt` 字段，**只替换 `{{}}` 占位，不改结构**。
@@ -22,7 +22,7 @@
 
 ════════ 第 0 步：锁检查（只读，不做任何写入）════════
 
-读 {{PLANS_DIR}}/.harness-active（JSON：active / storyId / title / mode / activatedAt）。
+读 {{PLANS_DIR}}/.active-story（JSON：{ storyId, activatedAt }），或执行 harness.js status。
 
 | 情况 | 动作 |
 |------|------|
@@ -122,18 +122,18 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
   输出「本轮无新增缺陷」并跳第 6 步，不建流、不推进。
 
 之后**严格按 /start skill 的三步循环执行**：
-  Step 1 执行 dispatch.js → Step 2 按 status 四态（ready / fix_loop / blocked / terminal）分支
+  Step 1 执行 `harness.js next <storyId>` → Step 2 按 status 四态（ready / fix_loop / blocked / terminal）分支
   → Step 3 子 Agent 汇报后回 Step 1。
-修复、门控、dev-pass、TAPD 回写全部由 harness 负责，本任务不介入。
+修复、门控、写保护、TAPD 回写全部由 harness 负责，本任务不介入。
 
 ════════ 第 5 步：终态处理 ════════
 
-dispatch 返回 terminal 时，**不要自动重开工作流**，输出待办并结束：
+`harness.js next` 返回 terminal 时，**不要自动重开工作流**，输出待办并结束：
 
-  本 Story 主流程已完成（至 Git 提交 + MR）。本轮检测到 N 个新缺陷：<id> <标题>...
-  建议执行 /harness archive 归档后重新发起。
+  本 Story 主流程已完成（交付收尾完成）。本轮检测到 N 个新缺陷：<id> <标题>...
+  建议执行 /archive 归档后重新发起。
 
-不做 --rollback：定时任务无权决定「何时开启新一轮开发」。
+不做 rollback：定时任务无权决定「何时开启新一轮开发」。
 
 ════════ 第 6 步：输出报告 ════════
 
@@ -152,8 +152,8 @@ dispatch 返回 terminal 时，**不要自动重开工作流**，输出待办并
 ════════ 铁律 ════════
 
 - 🚫 不新建 storyId，永远复用 {{STORY_ID}}
-- 🚫 不手改 bug-list.json / e2e-state.json / dev-pass.json
-- 🚫 不删除 .harness-active（清理激活状态只能由 /end 执行）
+- 🚫 不手改 bug-list.json / e2e-state.json / .active-story
+- 🚫 不删除 .active-story（清理激活状态只能由 /end 执行）
 - 🚫 不自行分析根因、不改代码、不建 Agent Team —— 这些是 harness 的职责
 - 🚫 不执行 git commit / push，改动留在工作区由人处理
 - 🚫 自动 repair 到终态后不自动重开
@@ -182,15 +182,15 @@ TAPD 只能告诉我们「它现在是 reopened」，不能告诉我们「这个
 | `writeback.statusChangedAt` | 是否改过 TAPD 状态 |
 
 评论时间靠**实时调 `get_comments`** 获得，不在 `bug-list.json` 里存 `lastCommentAt` ——
-避免为单一用途给契约加字段（schema 骨架体积护栏也吃紧）。
+避免为单一用途给契约增加冗余字段。
 
 ## 与旧版（自建 Agent Team）的区别
 
 | 维度 | 旧版 | 本版 |
 |------|------|------|
-| 修复实现 | 自建 planner/generator/evaluator Team | `/start fixbugs` 7 Phase 流水线 |
-| 状态信源 | `todo-list.md` + `.lock` + 指纹 | `bug-list.json` + `.harness-active` |
-| 质量门控 | evaluator 主观四查 | AC 契约 + schema + 门控脚本 |
+| 修复实现 | 自建 planner/generator/evaluator Team | `/start fixbugs` 5 Phase 流水线 |
+| 状态信源 | `todo-list.md` + `.lock` + 指纹 | `bug-list.json` + `.active-story` |
+| 质量门控 | evaluator 主观四查 | AC 契约 + 原生底线门控 |
 | 提示词长度 | 392 行（内联整套流程） | ~150 行（大部分交给 harness） |
 
 旧版最大的问题是**两套状态机互相污染**（旧 skill 自己记录过这个坑）。

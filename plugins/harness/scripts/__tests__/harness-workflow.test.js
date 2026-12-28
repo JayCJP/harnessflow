@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+/**
+ * harness-workflow.test.js — V2 5-Phase 核心工作流端到端回归测试
+ *
+ * 覆盖:
+ *   1. start --input 强校验（typo/非数组/mode 冲突 fail-closed，不写 .active-story）
+ *   2. 单例锁与 end/status
+ *   3. run 模式 0→1→2→3→4→5 全链路（含 open-questions confirm + 裁决投影 + Figma + batches + fix-loop + amend-scope + git-submit + 自动解锁）
+ *   4. advance 越界/倒退/跳相阻断 + rollback 归档与重置预算
+ *   5. archive / restore / list / archive-status 与归档后同 storyId 复跑（tapd-bug-cron 兼容）
+ *   6. --bypass 热修复模式跳过范围审计
+ */
+
+const fs = require('fs')
+const path = require('path')
+const { spawnSync } = require('child_process')
+const { makeSandbox, ok, section, summarize } = require('./_helpers')
+
+const sandbox = makeSandbox('harness-v2-flow-')
+const SCRIPTS_DIR = path.join(__dirname, '..')
+const HARNESS_JS = path.join(SCRIPTS_DIR, 'commands', 'harness.js')
+
+const harness = require(HARNESS_JS)
+const { readStateFile, readActiveStory, readStoryInfo, isWorkflowTerminal } = require(path.join(SCRIPTS_DIR, 'lib/story-state'))
+const debugLog = require(path.join(SCRIPTS_DIR, 'lib/debug-log'))
+
+function runCli (args) {
+  const r = spawnSync(process.execPath, [HARNESS_JS, ...args], {
+    encoding: 'utf-8',
+    env: {
+      ...process.env,
+      CODEBUDDY_PROJECT_DIR: sandbox.root,
+      CLAUDE_PROJECT_DIR: sandbox.root
+    }
+  })
+  let json = null
+  try { json = JSON.parse((r.stdout || '').trim()) } catch (e) {}
+  return { status: r.status, json, stdout: r.stdout, stderr: r.stderr }
+}
+
+// ── 1. start --input 强校验 ──
+section('1. start --input 原生底线校验（fail-closed）')
+
+const badInput1 = path.join(sandbox.root, 'bad-typo.json')
+fs.writeFileSync(badInput1, JSON.stringify({ mode: 'run', sources: { figmaUrl: 'https://figma.com/x' } }))
+const rBad1 = runCli(['start', 'S-BAD1', '测试', '--input', badInput1])
+ok('figmaUrl 单数拼写错键 -> exit 1', rBad1.status === 1 && !rBad1.json.ok)
+ok('失败时不写 .active-story', readActiveStory() === null)
+
+const badInput2 = path.join(sandbox.root, 'bad-arr.json')
+fs.writeFileSync(badInput2, JSON.stringify({ mode: 'run', sources: { figmaUrls: 'https://figma.com/x' } }))
+ok('figmaUrls 非数组 -> exit 1', runCli(['start', 'S-BAD2', '测试', '--input', badInput2]).status === 1)
+
+const conflictInput = path.join(sandbox.root, 'conflict.json')
+fs.writeFileSync(conflictInput, JSON.stringify({ mode: 'fixbugs', sources: {} }))
+ok('CLI --mode 与文件 mode 冲突 -> exit 1',
+  runCli(['start', 'S-BAD3', '测试', '--mode=run', '--input', conflictInput]).status === 1)
+
+// ── 2. 完整 0 → 1 → 2 → 3 → 4 → 5 端到端链路 ──
+section('2. run 模式 5-Phase 全链路流转')
+
+const goodInput = path.join(sandbox.root, 'good-run.json')
+fs.writeFileSync(goodInput, JSON.stringify({
+  mode: 'run',
+  sources: {
+    figmaUrls: ['https://www.figma.com/design/abc/order?node-id=1-2'],
+    terminal: 'PC',
+    text: '订单列表导出'
+  }
+}))
+
+const s1 = runCli(['start', 'S-RUN', '订单导出', '--input', goodInput])
+ok('start --input 成功 (exit 0)', s1.status === 0 && s1.json.ok)
+ok('hasFigmaDesign 自动推导为 true', s1.json.hasFigmaDesign === true)
+ok('.active-story 已写入指向 S-RUN', readActiveStory()?.storyId === 'S-RUN')
+ok('单例锁拦截第二个 start', runCli(['start', 'S-DUP', '另一个']).status === 1)
+
+const dir = sandbox.storyDir('S-RUN')
+
+// Phase 0：写需求、AC、带未确认项的 open-questions
+fs.writeFileSync(path.join(dir, 'requirement-analysis.md'), '# 需求分析\n订单导出功能\n')
+fs.writeFileSync(path.join(dir, 'acceptance-criteria.json'), JSON.stringify({
+  featurePoints: [{ id: 'FP-1', source: '导出按钮', coverage: 'covered', acIds: ['AC-1'] }],
+  criteria: [{ id: 'AC-1', description: '点击导出下载 CSV', extraNote: '允许额外字段' }]
+}, null, 2))
+fs.writeFileSync(path.join(dir, 'open-questions.json'), JSON.stringify({
+  questions: [{ id: 'Q-1', question: '导出上限条数？', blocking: true, resolution: '最多 5000 条' }]
+}, null, 2))
+
+const next0Blocked = harness.nextStep('S-RUN')
+ok('Phase 0 存在未确认问题 -> next 返回 blocked', next0Blocked.status === 'blocked' && next0Blocked.recovery.type === 'user_confirmation_required')
+ok('未确认时 advance 0→1 被门控拦截', harness.advancePhase('S-RUN', 1).exitCode === 1)
+
+const conf = harness.confirmQuestion('S-RUN', { qid: 'Q-1', answer: '最多 10000 条' })
+ok('confirm 落账成功且 pending 为空', conf.ok && conf.pending.length === 0)
+
+const next0Ready = harness.nextStep('S-RUN')
+ok('确认后 next 返回 readyToAdvance=true', next0Ready.status === 'ready' && next0Ready.readyToAdvance === true)
+
+const adv01 = harness.advancePhase('S-RUN', 1)
+ok('advance 0→1 成功', adv01.exitCode === 0 && adv01.output.toPhase === 1)
+ok('用户裁决已自动投影到 requirement-analysis.md',
+  fs.readFileSync(path.join(dir, 'requirement-analysis.md'), 'utf-8').includes('最多 10000 条'))
+
+// Phase 1：Figma 硬门控 + task-dag + batches
+fs.writeFileSync(path.join(dir, 'task-dag.md'), '# Task DAG\n')
+fs.writeFileSync(path.join(dir, 'task-dag.json'), JSON.stringify({
+  tasks: [
+    { id: 'task-01', title: '导出按钮', files: ['src/Export.vue'], acceptanceCriteria: ['AC-1'], figmaRefs: [{ nodeId: '1:2', name: '导出按钮', link: 'https://figma.com/x?node-id=1-2' }] },
+    { id: 'task-02', title: '导出接口', files: ['src/api.js'], acceptanceCriteria: ['AC-1'] }
+  ],
+  batches: [
+    { batchId: 1, taskIds: ['task-01'] },
+    { batchId: 2, taskIds: ['task-02'] }
+  ]
+}, null, 2))
+
+ok('缺少 figma-frame-inventory.json 时 1→2 门控拦截', harness.advancePhase('S-RUN', 2).exitCode === 1)
+
+fs.writeFileSync(path.join(dir, 'figma-frame-inventory.json'), JSON.stringify({
+  frames: [{ id: '1:2', name: '导出按钮', link: 'https://figma.com/x?node-id=1-2', type: 'component' }]
+}, null, 2))
+
+const adv12 = harness.advancePhase('S-RUN', 2)
+ok('补齐 frame-inventory 后 advance 1→2 成功', adv12.exitCode === 0)
+
+// Phase 2：多 batch + advance 2→3
+const next2 = harness.nextStep('S-RUN')
+ok('Phase 2 多 batch 时 next 必派发 frontend-developer 且输出 batches(2)（不跳过开发）',
+  next2.nextAgent === 'frontend-developer' &&
+  typeof next2.agentPrompt === 'string' &&
+  next2.agentPrompt.length > 0 &&
+  !next2.readyToAdvance &&
+  Array.isArray(next2.batches) &&
+  next2.batches.length === 2)
+const adv23 = harness.advancePhase('S-RUN', 3)
+ok('advance 2→3 成功', adv23.exitCode === 0)
+
+// Phase 3：BLOCKER -> fix-loop -> fix-verification -> amend-scope -> 通过
+fs.writeFileSync(path.join(dir, 'code-review.json'), JSON.stringify({
+  issues: [{ id: 'B1', severity: 'BLOCKER', status: 'open', file: 'src/Export.vue', title: '缺少错误处理' }]
+}, null, 2))
+
+const next3Fix = harness.nextStep('S-RUN')
+ok('Phase 3 有 open BLOCKER -> next 返回 fix_loop', next3Fix.status === 'fix_loop')
+
+const fl = harness.runFixLoop('S-RUN')
+ok('fix-loop 成功回退 Phase 2 (round 1/2)', fl.exitCode === 0 && fl.output.round === 1 && readStateFile('S-RUN').phase === 2)
+ok('fix-loop 生成 fix-request.json', fs.existsSync(path.join(dir, 'fix-request.json')))
+
+// 修复后回到 Phase 3 并验证 amend-scope
+ok('修复完成推进回 Phase 3', harness.advancePhase('S-RUN', 3).exitCode === 0)
+const amend = harness.amendScope('S-RUN', ['src/utils/csv.js'])
+ok('amend-scope 成功追加范围外文件到 task-dag.json', amend.ok && amend.added.length === 1)
+
+fs.writeFileSync(path.join(dir, 'fix-verification.json'), JSON.stringify({
+  round: 1,
+  fixes: [{ id: 'B1', status: 'fixed', actualChange: '加 try-catch' }]
+}, null, 2))
+fs.writeFileSync(path.join(dir, 'code-review.json'), JSON.stringify({
+  issues: [{ id: 'B1', severity: 'BLOCKER', status: 'fixed', file: 'src/Export.vue', title: '缺少错误处理' }]
+}, null, 2))
+
+const adv34 = harness.advancePhase('S-RUN', 4)
+ok('Phase 3 无 open BLOCKER -> advance 3→4 成功', adv34.exitCode === 0)
+ok('刚进入 Phase 4 尚未提交 MR -> 非终态（修正 M3）', isWorkflowTerminal(readStateFile('S-RUN')) === false)
+
+// Phase 4：git-submit.json 校验 & 自动终态解锁
+ok('缺少 git-submit.json 时 4→5 拦截', harness.advancePhase('S-RUN', 5).exitCode === 1)
+fs.writeFileSync(path.join(dir, 'git-submit.json'), JSON.stringify({
+  storyId: 'S-RUN',
+  commitHash: 'a1b2c3d4',
+  branch: 'feat/S-RUN',
+  mrUrl: 'https://gitlab.example.com/mr/1',
+  targetBranch: 'dev',
+  kbUpdated: true
+}, null, 2))
+
+const adv45 = harness.advancePhase('S-RUN', 5)
+ok('advance 4→5 成功且 completed=true', adv45.exitCode === 0 && adv45.output.completed === true)
+ok('终态自动清除 .active-story 解锁 src/', readActiveStory() === null)
+ok('终态 next 返回 terminal + archive 建议', harness.nextStep('S-RUN').status === 'terminal')
+
+// ── 3. archive / restore / 同 ID 复跑 ──
+section('3. archive / restore / 同 storyId 复跑（cron 兼容）')
+
+const arch = harness.archiveStory('S-RUN')
+ok('archive 成功', arch.ok && arch.round === 1)
+ok('归档后 root 保留 story-info.json', readStoryInfo('S-RUN')?.status === 'archived')
+ok('归档后 debug.jsonl 快照已复制到 archive/round-1/', debugLog.read('S-RUN', { round: 1 }).length > 0)
+ok('归档后 list 可查到 round 1', harness.listArchives('S-RUN').rounds.length === 1)
+ok('归档后可用同一 storyId 重新 start（cron 复跑不冲突）',
+  harness.startWorkflow({ storyId: 'S-RUN', title: '第二轮', mode: 'fixbugs' }).ok === true)
+harness.endWorkflow()
+
+// ── 4. advance 越界/跳相/倒退 & rollback & --bypass ──
+section('4. 步长护栏 / rollback / --bypass')
+
+ok('跨相 advance 0→2 拒绝', harness.advancePhase('S-RUN', 2).exitCode === 1)
+ok('越界 advance 0→9 拒绝', harness.advancePhase('S-RUN', 9).exitCode === 1)
+
+const bp = harness.startWorkflow({ storyId: 'S-HOTFIX', title: '紧急修复', bypass: true })
+ok('--bypass 直接进入 Phase 2', bp.ok && bp.phase === 2)
+ok('--bypass Phase 2→3 跳过范围审计不报错', harness.advancePhase('S-HOTFIX', 3).exitCode === 0)
+const rb = harness.rollbackPhase('S-HOTFIX', 2)
+ok('rollback 3→2 成功', rb.exitCode === 0 && readStateFile('S-HOTFIX').phase === 2)
+harness.endWorkflow()
+ok('end 幂等且清除 .active-story', readActiveStory() === null && harness.endWorkflow().ok === true)
+
+// ── 5. 历史 7-Phase Story 终态兼容 ──
+section('5. 历史 7-Phase Story（phase=5/6, status=running）不误报活跃')
+
+const { getPhaseName } = require('../lib/phases')
+const legacyDir = sandbox.storyDir('S-LEGACY-P6')
+fs.mkdirSync(legacyDir, { recursive: true })
+fs.writeFileSync(path.join(legacyDir, 'e2e-state.json'), JSON.stringify({
+  storyId: 'S-LEGACY-P6', title: '旧7阶段故事', phase: 6, status: 'running', mode: 'run'
+}))
+ok('getPhaseName(6) 返回「工作流完成」而非「未知」', getPhaseName(6) === '工作流完成')
+ok('getStatus().workflows 不再把 phase>=5 的历史 running Story 报为活跃',
+  !harness.getStatus().workflows.some(w => w.storyId === 'S-LEGACY-P6'))
+
+summarize(sandbox)

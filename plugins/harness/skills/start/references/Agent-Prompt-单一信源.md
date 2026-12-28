@@ -1,21 +1,6 @@
-# Agent Prompt 单一信源（理解 prompt 来源时按需读取）
+# Agent Prompt 单一信源
 
-> 本文件从 `start/SKILL.md` 外移（渐进式披露）。仅当需要理解「为什么 prompt 不能加工」时读取。
+`agentPrompt` 由 `scripts/services/prompt-builder.js` 统一生成，**唯一运行时出口是 `harness.js next <storyId>`**。
 
-`agentPrompt` 由 `prompt-builder.js` 统一生成，**只有一个出口**: `dispatch.js` 输出的 `agentPrompt` 字段。
-它已包含 Story ID、当前 Phase、上一 Phase 摘要、契约文件内容、历史教训、约束条款、产出物清单，
-**无占位符，可直接原样注入**。
-
-> `advance-phase.js` **不输出** `agentPrompt`（v4 起）。推进完成后回 Step 1 重新执行
-> `dispatch.js`，由它给出新 Phase 的 prompt —— 推进与「下一步怎么走」是两件事。
-
-```
-node ${HARNESS}/dispatch.js <storyId>
-  └─ agentPrompt      ← 原样传给 Spawn 的 prompt 参数
-     nextAgent        ← 传给 Spawn 的 Agent 注册名
-     expectedOutputs  ← 本 Phase 应产出的文件（用于校验子 Agent 汇报）
-```
-
-**为什么不允许主 Agent 加工 prompt**: 一旦主 Agent 参与拼接，注入哪些上下文就变成一次自由裁量，
-不同轮次注入的内容会不一致，Phase 2 的 `files[]` 写入范围也可能被漏掉——这是流程不可控的直接来源。
-prompt 内容需要调整时，改 `prompt-builder.js`，不改主 Agent 行为。
+- `harness.js advance` 只负责裁定门控与推进状态，**不输出** `agentPrompt`。推进完成后一律回到 Step 1 重新执行 `harness.js next <storyId>` 获取新阶段 Prompt。
+- 静态规则与 JSON 输出样例写在各自的 `agents/*.md` 中，`prompt-builder.js` 只注入脚本独有的动态事实（契约路径、前序告警、多仓 `graphify` 状态、`batches`、`fix-loop` 上下文、`scope-amendments`、`kb-profile` 摘要）。

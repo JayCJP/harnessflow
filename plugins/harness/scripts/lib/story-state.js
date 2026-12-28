@@ -1,48 +1,25 @@
 /**
- * story-state.js — e2e-state.json 的读写与工作流查询
+ * story-state.js — e2e-state.json、.active-story 指针与轻量 story-info.json 读写
  *
- * 职责:
- *   - e2e-state.json 的 CRUD（readStateFile / writeStateFile）
- *   - 活跃工作流查询（findActiveWorkflows / hasActiveWorkflow）
- *   - Phase 完成状态判定（isPhaseCompleted）
- *   - 工作流终态判定（isWorkflowTerminal，唯一信源）
- *   - Story 目录清理（cleanStoryDir）
- *
- * 用法:
- *   const { readStateFile, writeStateFile } = require('./story-state')
- *
- * 使用场景:
- *   - 相位跃迁: commands/advance-phase.js 是唯一改写 state.phase 的地方
- *   - 断点恢复: hooks/session-start.js 扫描活跃工作流并注入续跑指引
- *   - 人工诊断: audit/harness-audit.js 校验 .harness-active 与 e2e-state 一致性
- *
- * 说明:
- *   - writeStateFile 会把「变更前后 diff + 变更后全量快照」写进 debug 载荷层，
- *     供 debug-replay 重建任意时刻状态；updatedAt 每次写入必变、无信息量，不进 diff。
- *     debug 记录静默失败，绝不影响状态写入。
- *   - readStateFile 解析失败时返回 `{ _parseError }` 而非 null：调用方据此区分
- *     「文件不存在」与「文件损坏」，前者可创建、后者必须人工介入。
- *   - 状态文件只有 advance-phase.js / create-workflow.js / archive-story.js /
- *     harness-workflow.js 可写，由 hooks/enforce-state-file.js 强制。
+ * @module story-state
  */
 
 const fs = require('fs')
 const path = require('path')
-const { PLANS_DIR, getStoryDir, ensureStoryDir, listStoryDirs } = require('./paths')
-const { ARTIFACT } = require('./artifacts')
-const { PHASE_SLUGS, MAIN_FLOW_END_PHASE } = require('./phases')
+const { PROJECT_ROOT, PLANS_DIR, getStoryDir, ensureStoryDir, listStoryDirs, toPosix } = require('./paths')
+const { ARTIFACT, ACTIVE_STORY_FILE } = require('./artifacts')
+const { TERMINAL_PHASE } = require('./phases')
+const { loadRepos } = require('./repos')
 const debugLog = require('./debug-log')
 
-/**
- * 读取并解析 e2e-state.json
- * @param {string} storyId - Story ID
- * @returns {Object|null} 状态对象，文件不存在时返回 null，解析失败返回 { _parseError }
- */
+/** 默认最大审查修复轮次 */
+const DEFAULT_MAX_REVIEW_FIX_ROUNDS = 2
+
+// ─── e2e-state.json CRUD ────────────────────────────────────────
+
 function readStateFile (storyId) {
   const filePath = path.join(getStoryDir(storyId), ARTIFACT.E2E_STATE)
-  if (!fs.existsSync(filePath)) {
-    return null
-  }
+  if (!fs.existsSync(filePath)) return null
   try {
     return JSON.parse(fs.readFileSync(filePath, 'utf-8'))
   } catch (e) {
@@ -50,18 +27,11 @@ function readStateFile (storyId) {
   }
 }
 
-/**
- * 写入 e2e-state.json
- * @param {string} storyId - Story ID
- * @param {Object} state - 状态对象
- * @returns {void}
- */
 function writeStateFile (storyId, state) {
   ensureStoryDir(storyId)
   const filePath = path.join(getStoryDir(storyId), ARTIFACT.E2E_STATE)
 
-  // debug 载荷层：记录变更前后 diff + 变更后全量快照（供 debug-replay 重建任意时刻状态）。
-  // updatedAt 每次写入必变、无信息量，不进 diff。record 静默失败不影响状态写入。
+  // debug 载荷层：记录变更前后 diff + 变更后快照（静默失败不阻塞写入）
   let before = null
   try {
     if (fs.existsSync(filePath)) before = JSON.parse(fs.readFileSync(filePath, 'utf-8'))
@@ -75,107 +45,178 @@ function writeStateFile (storyId, state) {
     }
   }
   debugLog.record(storyId, 'state_change', { diff, after: state }, {
-    source: 'state.js',
+    source: 'story-state.js',
     phase: state && typeof state.phase === 'number' ? state.phase : null
   })
 
   fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf-8')
 }
 
-/**
- * 查找所有活跃的工作流（status 为 running 或 paused）
- * @returns {Array<{storyId: string, state: Object}>} 活跃的工作流列表
- */
 function findActiveWorkflows () {
   const dirs = listStoryDirs()
   const workflows = []
-
   for (const dir of dirs) {
-    const stateFile = path.join(PLANS_DIR, dir, ARTIFACT.E2E_STATE)
-    if (!fs.existsSync(stateFile)) continue
-
-    try {
-      const state = JSON.parse(fs.readFileSync(stateFile, 'utf-8'))
-      if (state.status === 'running' || state.status === 'paused') {
-        workflows.push({ storyId: dir, state })
-      }
-    } catch (e) {
-      // JSON 解析失败，忽略
+    const state = readStateFile(dir)
+    if (!state || state._parseError) continue
+    if ((state.status === 'running' || state.status === 'paused') && !isWorkflowTerminal(state)) {
+      workflows.push({ storyId: dir, state })
     }
   }
-
   return workflows
 }
 
 /**
- * 检查是否有活跃的 e2e 工作流
- * @returns {boolean}
- */
-function hasActiveWorkflow () {
-  return findActiveWorkflows().length > 0
-}
-
-/**
- * 检查指定 Phase 是否已完成
- * @param {Object} state - 状态对象
- * @param {number} phaseNum - Phase 编号
- * @returns {boolean}
- */
-function isPhaseCompleted (state, phaseNum) {
-  const phaseKey = `${phaseNum}_${PHASE_SLUGS[phaseNum]}`
-  const phaseState = state?.phases?.[phaseKey]
-  return phaseState?.status === 'completed'
-}
-
-/**
- * 判断工作流是否已结束（终态）
- *
- * 「结束」的唯一信源 = MAIN_FLOW_END_PHASE（由 PHASE_SLUGS 推导，指向 Git 提交阶段），
- * Phase 表增删时自动适配，调用方禁止自行硬编码 Phase 编号 —— session-stop.js 曾硬编码
- * `phase >= 8`，而终态实为 7，导致自动 end 永不触发。
- *
- * 阈值取 Git 提交阶段而非 MAX_PHASE：主流程「评审 → 知识库 → 提交+建 MR」走完即算结束，
- * 其后的云端部署是可选阶段，phase 停在 deployment 时同样视为已结束，不阻塞自动 end 与归档。
- *
- * status === 'completed' 一并视为终态：advance-phase 在 Git 提交阶段完成时会写下它，
- * 直接改状态文件的场景（复档 / 人工收尾）也靠这一支判定。
- *
- * @param {Object} state - e2e-state.json 状态对象
- * @returns {boolean} 已结束为 true
+ * 终态判定（唯一信源）:
+ *   仅 status === 'completed' 或 phase 到达 TERMINAL_PHASE(5) 才算终态。
+ *   避免刚进入 Phase 4（交付收尾，尚未提交 MR）就被误判为终态。
  */
 function isWorkflowTerminal (state) {
   if (!state) return false
-  return Number(state.phase) >= MAIN_FLOW_END_PHASE || state.status === 'completed'
+  return state.status === 'completed' || Number(state.phase) >= TERMINAL_PHASE
 }
 
-/**
- * 清理 Story 目录（删除空目录或整个目录）
- * @param {string} storyId - Story ID
- * @param {boolean} force - 是否强制删除（即使目录非空）
- * @returns {void}
- */
-function cleanStoryDir (storyId, force = false) {
-  const dir = getStoryDir(storyId)
-  if (!fs.existsSync(dir)) return
-
-  if (force) {
-    fs.rmSync(dir, { recursive: true, force: true })
-    return
+function getMaxFixRounds (storyId) {
+  const state = readStateFile(storyId)
+  if (state && typeof state.maxReviewFixRounds === 'number' && state.maxReviewFixRounds > 0) {
+    return state.maxReviewFixRounds
   }
+  return DEFAULT_MAX_REVIEW_FIX_ROUNDS
+}
 
-  // 非强制：仅删除空目录
-  const files = fs.readdirSync(dir)
-  if (files.length === 0) {
-    fs.rmdirSync(dir)
+// ─── 极简全局激活指针（.active-story） ──────────────────────────
+// 仅存 { storyId, activatedAt }：避免历史残留的 running e2e-state.json 锁死 src/，
+// 同时主流程到达终态（Phase 5）或 /end 时自动清除。
+
+function readActiveStory () {
+  if (!fs.existsSync(ACTIVE_STORY_FILE)) return null
+  try {
+    const data = JSON.parse(fs.readFileSync(ACTIVE_STORY_FILE, 'utf-8'))
+    if (data && typeof data.storyId === 'string' && data.storyId.trim()) {
+      return { storyId: data.storyId.trim(), activatedAt: data.activatedAt || null }
+    }
+    return null
+  } catch (e) {
+    return null
   }
+}
+
+function writeActiveStory (storyId) {
+  if (!fs.existsSync(PLANS_DIR)) fs.mkdirSync(PLANS_DIR, { recursive: true })
+  const payload = { storyId, activatedAt: new Date().toISOString() }
+  fs.writeFileSync(ACTIVE_STORY_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf-8')
+  return payload
+}
+
+function clearActiveStory () {
+  if (fs.existsSync(ACTIVE_STORY_FILE)) {
+    fs.unlinkSync(ACTIVE_STORY_FILE)
+    return true
+  }
+  return false
+}
+
+// ─── 轻量 story-info.json 身份卡（归档不移走，支持 cron 复跑与缺参回退） ──
+
+function projectSources (sources) {
+  if (!sources || typeof sources !== 'object') return {}
+  const keys = ['tapdUrl', 'workspaceId', 'storyIdInTapd', 'owner', 'statusFilter',
+    'terminal', 'prototypeUrls', 'figmaUrls', 'docs']
+  const out = {}
+  for (const k of keys) {
+    const v = sources[k]
+    if (v === undefined || v === null || v === '') continue
+    if (Array.isArray(v) && v.length === 0) continue
+    out[k] = v
+  }
+  return out
+}
+
+function readStoryInfo (storyId) {
+  const filePath = path.join(getStoryDir(storyId), ARTIFACT.STORY_INFO)
+  if (!fs.existsSync(filePath)) return null
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8'))
+  } catch (e) {
+    return { _parseError: e.message }
+  }
+}
+
+function writeStoryInfo (storyId, info) {
+  ensureStoryDir(storyId)
+  const filePath = path.join(getStoryDir(storyId), ARTIFACT.STORY_INFO)
+  info.updatedAt = new Date().toISOString()
+  fs.writeFileSync(filePath, JSON.stringify(info, null, 2) + '\n', 'utf-8')
+  return info
+}
+
+function ensureStoryInfo (storyId, opts = {}) {
+  const existing = readStoryInfo(storyId)
+  if (existing && !existing._parseError) return existing
+  const repos = loadRepos(storyId)
+  return writeStoryInfo(storyId, {
+    version: 1,
+    storyId,
+    title: opts.title || '',
+    mode: opts.mode === 'fixbugs' ? 'fixbugs' : 'run',
+    createdAt: new Date().toISOString(),
+    initialPhase: opts.phase != null ? opts.phase : 0,
+    sources: projectSources(opts.sources),
+    repos: { primary: repos.primary, names: Object.keys(repos.repos || {}) },
+    workflowRoot: toPosix(PROJECT_ROOT)
+  })
+}
+
+function refreshStoryInfoSources (storyId, sources) {
+  const info = readStoryInfo(storyId)
+  if (!info || info._parseError) return { updated: false, sources: {} }
+  const next = projectSources(sources)
+  if (JSON.stringify(info.sources || {}) === JSON.stringify(next)) {
+    return { updated: false, sources: next }
+  }
+  info.sources = next
+  writeStoryInfo(storyId, info)
+  return { updated: true, sources: next }
+}
+
+function markStoryInfoArchived (storyId, meta) {
+  const info = readStoryInfo(storyId)
+  if (!info || info._parseError) return false
+  Object.assign(info, {
+    status: 'archived',
+    archivedAt: meta.archivedAt,
+    archiveRound: meta.archiveRound,
+    archiveDir: meta.archiveDir,
+    phaseReached: meta.phaseReached
+  })
+  writeStoryInfo(storyId, info)
+  return true
+}
+
+function markStoryInfoRestored (storyId, meta) {
+  const info = readStoryInfo(storyId)
+  if (!info || info._parseError) return false
+  Object.assign(info, {
+    status: 'running',
+    restoredAt: meta.restoredAt,
+    restoredFromRound: meta.restoredFromRound
+  })
+  writeStoryInfo(storyId, info)
+  return true
 }
 
 module.exports = {
+  DEFAULT_MAX_REVIEW_FIX_ROUNDS,
   readStateFile,
   writeStateFile,
   findActiveWorkflows,
-  hasActiveWorkflow,
-  isPhaseCompleted,
   isWorkflowTerminal,
-  cleanStoryDir
+  getMaxFixRounds,
+  readActiveStory,
+  writeActiveStory,
+  clearActiveStory,
+  readStoryInfo,
+  ensureStoryInfo,
+  refreshStoryInfoSources,
+  markStoryInfoArchived,
+  markStoryInfoRestored
 }

@@ -13,8 +13,7 @@
  *     落 scope-amendments.json 交 Phase 3 审查核对
  *
  * 说明:
- *   - 这里是 task-dag.json 之外唯一的匹配实现（此前在 dev-pass.js 与 enforce-dev-pass.js
- *     各有一份逐行同构的实现，两份一旦分叉，「声明范围」就没有唯一答案）。
+ *   - 这里是 task-dag.json 之外唯一的声明范围匹配实现（单一信源，供 policy.js 事后审计消费）。
  *   - 2026-09 之前的形态是「Phase 2 写文件时实时拦截范围外文件」—— 该 Hook 拦截已取消，
  *     原因有三:
  *       1. Phase 1 规划无法穷尽依赖（新增文件 / 跨模块公共组件 / 类型定义 / 跨仓适配），

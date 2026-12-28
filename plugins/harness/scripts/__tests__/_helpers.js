@@ -12,18 +12,17 @@
  *
  *   // 沙箱必须在 require 被测模块之前建好（见下方说明）
  *   const sandbox = makeSandbox('harness-flow-')
- *   const state = require('../lib/state')
+ *   const { ensureStoryDir } = require('../lib/paths')
  *
  *   section('1. xxx')
  *   ok('断言名', cond, '失败时附加的细节')
  *   summarize(sandbox)          // 末尾调用，内部会 cleanup + process.exit
  *
  * 说明:
- *   - **沙箱必须在 require 被测模块之前调用**: state.js 的 PROJECT_ROOT / PLANS_DIR 是
+ *   - **沙箱必须在 require 被测模块之前调用**: paths.js 的 PROJECT_ROOT / PLANS_DIR 是
  *     模块加载期求值的，晚设环境变量会让沙箱失效、测试读写真实项目目录。
  *     两个环境变量必须同时设置，只设其一同样会失效。
- *   - **沙箱是可选的**: experience-lessons.test.js 的 EXPERIENCE_DIR 由 __dirname 推导、
- *     不受环境变量影响，它有意不建沙箱、只断言结构性质。不要强制所有测试建沙箱。
+ *   - **沙箱是可选的**: 纯逻辑/结构断言测试可以不建沙箱。
  *   - 模块级 pass/failures 是有意为之: run-all.js 用 spawnSync 串行跑每个测试文件，
  *     每个文件是独立进程，不存在状态串台。
  *   - 本文件不以 .test.js 结尾，run-all.js 的发现规则不会把它当测试跑。

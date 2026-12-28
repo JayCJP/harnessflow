@@ -18,7 +18,13 @@
     "phase-management"
   ],
   "category": "开发工具",
-  "agents": "./agents",
+  "agents": [
+    "./agents/需求分析师.md",
+    "./agents/任务规划师.md",
+    "./agents/前端开发工程师.md",
+    "./agents/代码审查师.md",
+    "./agents/发布助手.md"
+  ],
   "skills": "./skills",
   "hooks": "./hooks/hooks.json"
 }

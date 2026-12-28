@@ -3,28 +3,25 @@
  * debug-log.js — 全流程调试日志（载荷层）的单一信源
  *
  * 职责:
- *   - 在 story 目录下维护 debug.jsonl：全量记录命令输出 / 方法输出 / 钩子拒绝 / 状态变更
- *   - 与 trace.jsonl（索引层）分工：trace 记「发生了什么事件」（紧凑），
- *     debug 记「事件输出了什么内容」（全量 payload），供流程回顾分析
+ *   - 在 story 目录下维护 debug.jsonl：全量记录命令输出 / 方法输出 / 钩子拒绝 / 状态变更，供流程回顾分析
  *   - 提供 read() 读取端供 audit/debug-replay.js 回放
  *
  * 用法:
  *   作为模块引用（commands / hooks / services 在输出或决策点显式调用）:
  *     const debugLog = require('../lib/debug-log')
- *     debugLog.record(storyId, 'script_output', out, { source: 'dispatch.js', durationMs: 87 })
+ *     debugLog.record(storyId, 'script_output', out, { source: 'harness.js next', durationMs: 87 })
  *
- * 设计约束（见 docs/DEBUG_LOG_全流程调试日志_设计方案.md）:
- *   - 零运行时行为变更：纯追加旁路，写失败静默吞掉（与 trace.js 同哲学），绝不阻塞主流程
+ * 设计约束:
+ *   - 零运行时行为变更：纯追加旁路，写失败静默吞掉，绝不阻塞主流程
  *   - 不进 Agent 上下文：debug.jsonl 只被回放工具离线读取，不注入任何 prompt
  *   - 单条 payload 超 64KB 截断并记 sha1 指纹，保证可对账
  *   - 默认开启，HARNESS_DEBUG=0 关闭（逃生门）
- *   - 零写权限于状态机：只写自己的 debug.jsonl，不碰 e2e-state.json / dev-pass.json
+ *   - 零写权限于状态机：只写自己的 debug.jsonl，不碰 e2e-state.json / .active-story
  *
  * 说明:
- *   - 只依赖 lib/paths.js 取 Story 目录，**不 require lib/state.js**：state.js 的
- *     writeStateFile 会调用本模块记录 state_change，若本模块反过来顶层 require state，
- *     会形成加载期循环依赖（state 加载到一半时拿到不完整的 exports）。历史做法是惰性
- *     require 规避，现在两侧都只依赖零依赖的 paths.js，环从根上消失，无需再绕。
+ *   - 只依赖 lib/paths.js 与 lib/artifacts.js，**不 require lib/story-state.js**：story-state.js 的
+ *     writeStateFile 会调用本模块记录 state_change，若本模块反过来顶层 require story-state，
+ *     会形成加载期循环依赖；两侧共同依赖零依赖的 paths.js，环从根上消失。
  *   - seq 为 story 内单调递增序号：追加前从文件尾部读上一条的 seq（文件为追加型，
  *     尾读 8KB 足够；读不到按 0 起步）。回放时按文件顺序渲染，seq 供引用（「记录 #42」）。
  *
@@ -85,10 +82,10 @@ function lastSeq (filePath) {
  * 追加一条调试记录到 story 的 debug.jsonl（静默失败，绝不抛错）
  *
  * @param {string} storyId - Story ID（为空或 Story 目录不存在时静默跳过）
- * @param {string} kind - 记录类型: script_output | method_output | hook_decision | state_change | agent_report
+ * @param {string} kind - 记录类型: script_output | method_output | hook_decision | state_change
  * @param {*} data - 原始 payload（对象或任意可 JSON 序列化内容），超 64KB 截断并记指纹
  * @param {Object} [opts] - 附加信息
- * @param {string} [opts.source] - 产生记录的文件（如 'dispatch.js' / 'enforce-dev-pass.js'）
+ * @param {string} [opts.source] - 产生记录的文件（如 'harness.js' / 'guard.js'）
  * @param {number} [opts.phase] - 相关 Phase 编号
  * @param {number} [opts.durationMs] - 命令/方法耗时（毫秒）
  * @param {number} [opts.round] - 归档轮次：写入 archive/round-N/ 而非 root（归档动作自身的结果

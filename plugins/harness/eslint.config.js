@@ -1,17 +1,12 @@
 /**
  * eslint.config.js — harness 插件的 lint 配置（ESLint flat config）
  *
- * 为什么需要:
- *   - no-undef 取代 audit/harness-audit.js 里 178 行手写的正则悬空引用扫描器
- *     （那份实现自述「启发式……仍可能误报，故一律降为 WARNING」；ESLint 走真实 AST，
- *     准确率不是「高置信命中」而是确定的）
- *   - 统一风格: 改前 `function f (` 180 处 vs `function f(` 43 处且三个文件内部混用，
- *     harness-audit.js 全文双引号而其余 20 个文件单引号
+ * 职责:
+ *   - no-undef / no-unused-vars: 基于真实 AST 检查未定义引用与死代码
+ *   - 统一代码风格: CommonJS + neostandard（2 空格、单引号、无分号、函数名后空格）
  *
  * 约束:
- *   - 只进 devDependencies。插件被安装后必须 node 直跑、零运行时依赖
- *     （dependencies 为空 + vendor/ajv.bundle.js 是刻意设计）
- *   - vendor/ 必须排除: ajv.bundle.js 是 browserify 产物，单行十万字符
+ *   - 只进 devDependencies。插件被安装后必须 node 直跑、零运行时依赖（dependencies 为空）
  *
  * 用法:
  *   npm run lint        检查
@@ -22,8 +17,8 @@ const neostandard = require('neostandard')
 
 module.exports = [
   {
-    // vendor 是第三方 bundle（单行十万字符），node_modules 与 graphify-out 是生成物
-    ignores: ['vendor/**', 'node_modules/**', 'graphify-out/**']
+    // node_modules 与 graphify-out 是外部依赖或生成物
+    ignores: ['node_modules/**', 'graphify-out/**']
   },
 
   ...neostandard({
@@ -40,12 +35,11 @@ module.exports = [
       sourceType: 'commonjs'
     },
     rules: {
-      // ── 本次重构真正想要的规则 ──
-      // no-undef 是替换手写扫描器的核心（默认已开，此处显式声明意图）
+      // ── 核心规则 ──
       'no-undef': 'error',
       'no-unused-vars': ['error', {
         args: 'none', // 大量 JSDoc 化的回调保留形参名做文档，不视为未用
-        caughtErrors: 'none' // catch (e) 里静默吞掉是本项目的既定模式（trace/debug 旁路）
+        caughtErrors: 'none' // catch (e) 里静默吞掉是本项目的既定模式（debug 旁路 / 容错降级）
       }],
 
       // ── 与现有代码风格冲突、暂不强制的项 ──

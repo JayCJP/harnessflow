@@ -18,14 +18,14 @@
  *   node plugins/harness/scripts/audit/debug-replay.js <storyId> --verbose --out debug/replay.md
  *
  * 使用场景:
- *   - Story 卡住/失败后复盘：「每步 dispatch 说了什么」「门控为什么没过」「哪次编辑被 hook 拒了」
+ *   - Story 卡住/失败后复盘：「每步 next 说了什么」「门控为什么没过」「哪次编辑被 guard 拒了」
  *   - 查看某 Agent 当时收到的完整 prompt（script_output 的 agentPrompt 字段，--verbose 展开）
- *   - fix-loop 多轮回顾（--kind script_output 里 advance-phase 的 fixLoopContext）
+ *   - fix-loop 多轮回顾（--kind script_output 里 harness.js fix-loop / advance 的上下文）
  *
  * 说明:
  *   - 只读工具：不写任何文件（--out 除外），不进 Agent 上下文
- *   - 记录类型见 lib/debug-log.js: script_output / method_output / hook_decision / state_change / agent_report
- *   - 项目根解析与 harness-audit.js 相同：CODEBUDDY_PROJECT_DIR / CLAUDE_PROJECT_DIR / cwd
+ *   - 记录类型见 lib/debug-log.js: script_output / method_output / hook_decision / state_change
+ *   - 项目根解析与 lib/paths.js 一致：CODEBUDDY_PROJECT_DIR / CLAUDE_PROJECT_DIR / cwd
  *
  * @module debug-replay
  */
@@ -33,7 +33,7 @@
 const fs = require('fs')
 const path = require('path')
 const debugLog = require('../lib/debug-log')
-const { getPhaseName } = require('../lib/state')
+const { getPhaseName } = require('../lib/phases')
 
 // ─── 参数解析 ──────────────────────────────────────────────────
 
@@ -41,9 +41,10 @@ const args = process.argv.slice(2)
 const storyId = args.find(a => !a.startsWith('--') && !/^\d+$/.test(a)) || null
 
 function flagValue (name) {
-  const i = args.indexOf(name)
+  const flag = `--${name}`
+  const i = args.indexOf(flag)
   if (i !== -1 && args[i + 1] != null && !args[i + 1].startsWith('--')) return args[i + 1]
-  const prefix = `--${name}=`
+  const prefix = `${flag}=`
   const hit = args.find(a => a.startsWith(prefix))
   return hit ? hit.slice(prefix.length) : null
 }

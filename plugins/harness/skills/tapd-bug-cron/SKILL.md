@@ -3,7 +3,7 @@ name: tapd-bug-cron
 description: >
   TAPD 缺陷定时巡检与自动修复 —— 为某个 TAPD 需求创建定时任务，按 cron 周期轮询其关联缺陷。
   两种模式：只查（零副作用，只输出清单）与自动修复（命中后交给 /start fixbugs 走完整
-  7 Phase 流水线，含门控、dev-pass、TAPD 回写）。复用 harness 的 .harness-active 单例锁，
+  5 Phase 流水线，含门控、guard 写保护、TAPD 回写）。复用 harness 的 .active-story 单例锁，
   有进行中的工作流时本轮直接跳过。
   用户说「定时查 bug / 定时修 bug / 建个缺陷巡检任务 / 轮询这个需求的缺陷」时使用本 skill。
   单次手动修 bug 请直接用 /start fixbugs，不要走本 skill。
@@ -12,7 +12,7 @@ description: >
 # TAPD 缺陷定时巡检
 
 > **本 skill 只负责「定时触发」这一件事。** 修复本身完全交给 `/start fixbugs` ——
-> 分析、门控、dev-pass、验收、TAPD 回写都在那边，这里不重复实现，也不另建 Agent Team。
+> 分析、门控、写保护、验收、TAPD 回写都在那边，这里不重复实现，也不另建 Agent Team。
 
 ## 模式判定
 
@@ -72,15 +72,15 @@ reopened 判定也失去依据。
 
 ### 铁律 1：有进行中的 harness → 本轮直接返回
 
-定时任务第 0 步读 `.codebuddy/plans/.harness-active`：
+定时任务第 0 步检查激活锁：读 `.codebuddy/plans/.active-story`（或执行 `node ${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js status`）：
 
 | 情况 | 动作 |
 |---|---|
+| 不存在（或 `active: false`） | 正常执行 |
 | 存在且 `storyId` 是本任务的 Story | 输出「上一轮仍在执行（Phase N），本轮跳过」，**不查 TAPD、不改任何文件** |
 | 存在但 `storyId` 是别的 Story | 输出「其他 Story 占用中（X），本轮跳过」 |
-| 不存在 | 正常执行 |
 
-**不新建 `.lock`** —— harness 的 `.harness-active` 就是单例锁，加一层就是两个信源。
+**不新建 `.lock`** —— harness 的 `.active-story` 就是单例锁，加一层就是两个信源。
 
 **不自动清理陈旧标志**：标志残留时应提示用户执行 `/end`，清理激活状态属状态操作，
 定时任务无权替用户决定。
@@ -117,14 +117,14 @@ TAPD 只说「它现在是 reopened」，不说「这个 reopened 是不是我�
 
 ## 到终态后怎么办
 
-`dispatch` 返回 `terminal` 时，定时任务**不自动重开**，只输出待办：
+`harness.js next` 返回 `terminal` 时，定时任务**不自动重开**，只输出待办：
 
 ```
-本 Story 主流程已完成（至 Git 提交 + MR）。本轮检测到 N 个新缺陷：...
-建议 /harness archive 归档后重新发起。
+本 Story 主流程已完成（交付收尾完成）。本轮检测到 N 个新缺陷：...
+建议 /archive 归档后重新发起。
 ```
 
-不做自动 `--rollback`：那等于让定时任务决定「什么时候开启新一轮开发」，是判断权回流。
+不做自动 `rollback`：那等于让定时任务决定「什么时候开启新一轮开发」，是判断权回流。
 
 ---
 

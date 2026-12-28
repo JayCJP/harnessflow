@@ -1,91 +1,9 @@
-# Phase 1 — 任务规划
+# Phase 1 — 任务规划（`task-planner`）
 
-> 门控实现：`services/policy.js` → `checkPhase1Gate()`
-> 通用三道检查见 [README.md](./README.md)
-
-## 职责
-
-Agent 注册名 **`task-planner`**（任务规划师）。基于 Phase 0 产出物把需求拆成可并行的任务 DAG，
-并在 `task-dag.json` 的 `files[]` 中**尽量列全待修改文件** —— 该字段是 Phase 2→3 范围审计的
-比对基准（`scope-amendments.json`），列得越准，Phase 3 需要核对的范围外文件越少。
-
-漏写不会挡住开发（2026-09 起 hook 不再按 files 拦截），但每个实际改动范围外的文件都要在
-Phase 3 审查里被逐条追问必要性。
-
-有 Figma 链接时，本 Phase 才处理设计稿（需求分析师只标 UI 改动点、不拉稿）：
-`use_skill("figma-to-component-map")` 针对要拆的组件精确拉取，产出 frame 清单并给 task 绑
-`figmaRefs`。真正的「按需拉稿」，避免需求阶段猜测性全量拉取。
-
-前置条件：Figma 桌面端需运行且已打开该文件。未运行时子 Agent 应如实告知并停止，
-不得退回缓存数据 —— 这条已写进本 Phase 的 `agentPrompt`。
-
-## 产出物
-
-| 文件 | 契约 | 条件 |
-|------|------|------|
-| `task-dag.md` | — | 必需 |
-| `task-dag.json` | ✅ | 必需 |
-| `figma-frame-inventory.json` | ✅ | `requiredWhen: hasFigmaDesign` —— 状态位为 true 时转必需 |
-
-推进 Phase 1→2 成功时，`advance-phase.js` **自动签发 dev-pass**；`task-dag.json` 的 `files[]` 则作为 Phase 2→3 范围审计的比对基准。
-
-## 出门门控（Phase 1→2）
-
-| 检查 | 级别 | failureType |
-|------|------|-------------|
-| task 缺 `id` / `id` 重复 | BLOCKER (2) | `task_missing_id` `task_duplicate_id` |
-| task 写了 `name` 而非 `title` | BLOCKER (**1**，可自动修复) | `task_missing_title` |
-| task 的 `acceptanceCriteria` 为空 | BLOCKER (2) | `empty_ac_ref` |
-| `tasks` 数组为空 | BLOCKER (2) | `empty_ac_ref` |
-| `task-dag.json` JSON 解析失败 | BLOCKER (2) | `json_parse_error` |
-| 某条 AC 未被任何 task 引用（孤儿 AC） | BLOCKER (2) | `orphan_ac` |
-| task 引用了不存在的 AC ID | BLOCKER (2) | `invalid_ac_ref` |
-| **hasFigmaDesign** frame 缺 `id`/`name`/`link`/`type` 任一字段 | BLOCKER (2) | `figma_frame_incomplete` |
-| **hasFigmaDesign** task 的 `figmaNodeId` 不在 frame 清单中 | BLOCKER (2) | `invalid_figma_ref` |
-| **hasFigmaDesign** 含 `.vue` 的 task 完全没绑 `figmaNodeId`/`figmaRefs` | WARNING | — |
-
-最后一条只给 WARNING 的取舍：含 `.vue` 但可能是纯逻辑改动，一律阻断会把修复流程卡死；
-而「引用了不存在的 frame」是明确错误，必须 BLOCKER。
-
-## Figma 的两条独立通道
-
-| 通道 | 开关 | run | fixbugs | 作用 |
-|------|------|-----|---------|------|
-| **解析指引**（软） | 只看 `sources.figmaUrls` 非空 | ✅ 注入 | ✅ 注入 | prompt 里点名 `use_skill("figma-to-component-map")`，禁止凭链接猜 UI 结构 |
-| **硬门控**（阻断） | `state.hasFigmaDesign` | ✅ 开启 | ❌ 关闭 | 即上表三条 hasFigmaDesign 检查 |
-
-两者互不替代。fixbugs 不开硬门控是因为 Bug 修复只碰个别页面，要求全量 frame 清单会卡死流程；
-但「有设计稿就该去解析」两种模式都成立，所以解析指引不分模式注入。
-
-强制开启任何模式的硬门控：`node $HARNESS/create-workflow.js <storyId> --refresh-input --figma`
-
-## 契约格式
-
-`task-dag.json`（schema: `scripts/schemas/task-dag.schema.json`）
-```json
-{
-  "tasks": [{
-    "id": "task-1",
-    "title": "...",                              // MUST: title 而非 name
-    "files": ["src/store/config.js"],            // Phase 2→3 范围审计的比对基准，尽量列全
-    "acceptanceCriteria": ["AC-1"],              // MUST: 非空
-    "figmaLink": ["https://www.figma.com/..."],  // UI 任务必填，非 UI 任务为 null
-    "figmaRefs": [{ "nodeId": "3020:83533", "name": "编辑分组弹窗", "link": "https://www.figma.com/..." }],
-    "parallelizable": true,
-    "project": "userlive",                       // 跨项目时必填
-    "repoPath": "D:/workfile/userlive"           // 跨项目时必填（绝对路径）
-  }]
-}
-```
-
-`figma-frame-inventory.json`：每个 frame 含 `id`/`name`/`link`/`type`/`rect`，
-可选 `designSpec`（设计规格摘要）。这是唯一的 Figma 产出物。
-
-## 常见失败与对策
-
-- **Phase 2 产生大量范围外文件**：`files[]` 拆得太窄（常见：只列了入口文件，没列它依赖的
-  类型定义/枚举/公共层）。不会挡住开发，但 Phase 3 审查要逐条交代 —— 建议回到本 Phase
-  把稳定的改动面补全，而不是等审查被打回。
-- **孤儿 AC**：Phase 0 写了 AC 但拆 task 时漏掉。补 task 或补引用，不要删 AC。
-- **`figma_frame_incomplete`**：多因 Figma 桌面端未打开导致拉取残缺。确认桌面端状态后重拉，
-  不要手工补字段糊过门控。
+- **产出物**：`task-dag.md`、`task-dag.json`（`hasFigmaDesign=true` 时另产 `figma-frame-inventory.json`）。
+- **门控底线**：
+  - `task-dag.json`：`tasks` 非空，每条有唯一 `id`、`title`、非空 `files[]`、非空纯 ID `acceptanceCriteria[]`；`batches[]` 与 `figmaRefs[]` 存在时校验结构完整；跨仓 task 需含 `repoPath`。
+  - AC↔Task 交叉引用：无孤立 AC、无悬空引用、无 `"AC-1: 描述"` 格式漂移。
+  - `fixbugs` 模式：所有 `category=frontend` 的 `bugId` 必须被至少 1 个 task 承接。
+  - `hasFigmaDesign=true`：`figma-frame-inventory.json` 每项含 `id/name/link/type`，且 task 引用的 node 必须存在。
+- **推进**：`harness.js advance <storyId> 2` 成功后，Phase 2 自动开放 `src/` 写权限。如需强制开启 Figma 硬门控：`harness.js refresh-input <storyId> --figma`。

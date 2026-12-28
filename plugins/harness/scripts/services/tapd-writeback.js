@@ -17,7 +17,7 @@
  *   作为 CLI（生成评论正文，输出 JSON 的 text 字段直接给 create_comments）:
  *     node tapd-writeback.js <storyId> --compose to_backend --symptom "..." --frontend-checked "..." \
  *       --backend-service "..." --api-endpoint "..." --fields "..." --expected-behavior "..."
- *   作为 CLI（登记回写凭证，写盘前做 schema 校验）:
+ *   作为 CLI（登记回写凭证，写盘前做底线契约校验）:
  *     node tapd-writeback.js <storyId> --record <bugId> --kind fixed [--status-changed]
  *
  * 使用场景:
@@ -42,9 +42,8 @@ const fs = require('fs')
 const path = require('path')
 const { getStoryDir } = require('../lib/paths')
 const { ARTIFACT } = require('../lib/artifacts')
-const { appendTrace } = require('../lib/trace')
+const { checkBugListData } = require('../lib/contracts')
 const debugLog = require('../lib/debug-log')
-const { validateArtifact } = require('./schema-validator')
 
 /** 验收通过后写入的目标状态。写 resolved 会直接关单，禁止。 */
 const TARGET_STATUS = 'in_progress'
@@ -52,7 +51,7 @@ const TARGET_STATUS = 'in_progress'
 /** 目标状态期望的中文名，用于状态映射校验 */
 const TARGET_STATUS_LABEL = '接受/处理'
 
-/** 评论类型枚举 —— 与 bug-list.schema.json 的 writeback.commentKind 保持一致 */
+/** 评论类型枚举 —— 与 contracts.js 中 bug-list.json 的 writeback.commentKind 校验保持一致 */
 const COMMENT_KINDS = ['fixed', 'to_backend', 'to_collab', 'manual']
 
 /**
@@ -186,7 +185,7 @@ function isDuplicateWriteback (bug, kind) {
  * 把回写凭证写进 bug-list.json
  *
  * 只改内存对象并由调用方落盘，本函数不直接写文件 —— 保持「谁读谁写」的边界，
- * 避免与调用方的 schema 校验、原子写盘竞争。
+ * 避免与调用方的底线契约校验、原子写盘竞争。
  *
  * @param {Object} bugList - bug-list.json 的完整对象（原地修改）
  * @param {string} bugId - 缺陷 ID
@@ -291,7 +290,7 @@ if (require.main === module) {
         process.exit(1)
       }
       const r = verifyStatusMap(parsed)
-      appendTrace(storyId, { type: 'tapd_status_map_check', result: r.ok ? 'ok' : 'skip', message: r.message })
+      debugLog.record(storyId, 'method_output', { method: 'tapd_status_map_check', ok: r.ok, message: r.message }, { source: 'tapd-writeback.js' })
       console.log(JSON.stringify({ ok: r.ok, message: r.message, targetStatus: TARGET_STATUS }, null, 2))
       process.exit(r.ok ? 0 : 1)
     }
@@ -343,24 +342,23 @@ if (require.main === module) {
         console.log(JSON.stringify({ ok: false, error: r.error }, null, 2))
         process.exit(1)
       }
-      // 落盘前用同一份 schema 校验：bug-list 是 Phase 0→1 门控依据，
-      // 写坏了等于把门控的输入改成非法状态，比不写更糟
-      const check = validateArtifact(storyId, ARTIFACT.BUG_LIST, getStoryDir(storyId))
+      // 落盘前用原生底线校验确认回写后的内存对象合法，防止把 bug-list.json 写坏
+      const check = checkBugListData(bugList)
       if (!check.valid) {
         console.log(JSON.stringify({
           ok: false,
-          error: '回写后的 bug-list.json 未通过 schema 校验，已放弃本次写入',
+          error: '回写后的 bug-list.json 未通过底线校验，已放弃本次写入',
           errors: check.errors
         }, null, 2))
         process.exit(1)
       }
       fs.writeFileSync(listPath, JSON.stringify(bugList, null, 2) + '\n', 'utf-8')
-      appendTrace(storyId, { type: 'tapd_writeback_recorded', bugId: recordBugId, kind, statusChanged: args.includes('--status-changed') })
+      debugLog.record(storyId, 'method_output', { method: 'tapd_writeback_recorded', bugId: recordBugId, kind, statusChanged: args.includes('--status-changed') }, { source: 'tapd-writeback.js' })
       console.log(JSON.stringify({ ok: true, bugId: recordBugId, kind, writeback: bugList.bugs.find(b => String(b.bugId) === String(recordBugId)).writeback }, null, 2))
       process.exit(0)
     }
 
-    console.error(JSON.stringify({ error: '未指定操作：需要 --check-status-map 或 --record' }, null, 2))
+    console.error(JSON.stringify({ error: '未指定操作：需要 --check-status-map、--compose 或 --record' }, null, 2))
     process.exit(1)
   } catch (e) {
     debugLog.record(storyId, 'script_error', { error: e.message }, { source: 'tapd-writeback.js' })

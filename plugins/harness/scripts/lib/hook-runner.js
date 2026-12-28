@@ -19,17 +19,15 @@
  *         failure: { failureType, rootCause, resolution }
  *       }
  *     }
- *     return { decision: 'allow', additionalContext: 'dev-pass valid' }
+ *     return { decision: 'allow', additionalContext: 'guard passed' }
  *   })
  *
  * 说明:
  *   - **放行是默认与兜底**: 空 stdin、非 JSON stdin、handler 抛异常，全部输出
  *     { continue: true } 并 exit 0。Hook 的失效必须是"不拦"而不是"卡住主流程"。
  *   - **退出码是宿主契约**: 放行 exit 0，拒绝 exit 2（不是 1）。改动会让拦截静默失效。
- *   - deny 的 stopReason / failure 均为可选，与改造前逐个 hook 的输出形态保持一致:
- *     enforce-dev-pass 三种拒绝都带 stopReason + recordFailure，
- *     enforce-state-file 的补丁通道拒绝只有 permissionDecisionReason。
- *     不要为了"统一"给原本没有这些字段的分支补上——那是行为变更。
+ *   - deny 的 stopReason / failure 均为可选，调用方按需提供（如 `guard.js` 写保护拒绝带
+ *     stopReason 与 reason）。
  *   - additionalContext 缺省时输出纯 { continue: true }，不塞空的 hookSpecificOutput，
  *     保证与改造前逐字节一致。
  *   - 只依赖 node 内建与零依赖底座（stdin.js），可被任何 hook 安全引用。
@@ -43,10 +41,10 @@ const { readStdin } = require('./stdin')
 const PATCH_FILE_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm
 
 /** 会写文件的工具名（含 CodeBuddy 与 Claude Code 两套命名） */
-const WRITE_TOOLS = ['write_to_file', 'replace_in_file', 'apply_patch', 'Write', 'Edit']
+const WRITE_TOOLS = ['write_to_file', 'replace_in_file', 'apply_patch', 'Write', 'Edit', 'MultiEdit']
 
-/** 走 shell 通道的工具名 */
-const SHELL_TOOLS = ['Bash', 'execute_command']
+/** 走 shell 通道的工具名（含 Windows PowerShell） */
+const SHELL_TOOLS = ['Bash', 'PowerShell', 'execute_command']
 
 /**
  * 从 apply_patch 的 command 文本里提取涉及的文件路径

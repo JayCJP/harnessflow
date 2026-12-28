@@ -1,7 +1,7 @@
 {
   "name": "harness",
   "version": "1.0.0",
-  "description": "Harness 8-Phase 前端研发流水线插件",
+  "description": "Harness 5-Phase 前端研发流水线插件",
   "main": "index.js",
   "scripts": {
     "test": "node scripts/__tests__/run-all.js",
@@ -10,12 +10,12 @@
     "version:bump": "node ../../scripts/bump-version.js",
     "version:check": "node ../../scripts/bump-version.js --check",
     "version:sync": "node ../../scripts/bump-version.js --sync",
-    "debug:analyze": "node scripts/audit/debug-visualize.js"
+    "debug:replay": "node scripts/audit/debug-replay.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "comment:dependencies": "运行时必须零依赖 —— 插件被安装后 node 直跑，不能要求 npm install。ajv 以 vendor/ajv.bundle.js 形式内联。lint 工具只进 devDependencies。",
+  "comment:dependencies": "运行时零依赖 —— 插件安装后由 node 直接运行，无需 npm install。lint 工具仅在 devDependencies。",
   "dependencies": {},
   "devDependencies": {
     "eslint": "^9.0.0",

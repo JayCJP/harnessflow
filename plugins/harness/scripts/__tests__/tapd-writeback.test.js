@@ -159,7 +159,7 @@ section('7. 排期匹配边界（1218765 不应命中 12187651）')
 const fsx = require('fs')
 const pathx = require('path')
 const { runGateCheck } = require(pathx.join(SCRIPTS_DIR, 'services/policy'))
-const stateMod = require(pathx.join(SCRIPTS_DIR, 'lib/state'))
+const stateMod = require(pathx.join(SCRIPTS_DIR, 'lib/story-state'))
 
 const schedDir = sandbox.storyDir('SCHED-1')
 fsx.mkdirSync(schedDir, { recursive: true })
@@ -194,9 +194,9 @@ ok('task.bugId 显式承接 -> 已排期',
   !schedGate().blockers.some(b => b.type === 'bug_not_scheduled'))
 
 // ════════════════════════════════════════════════════════════
-section('8. 回写后 schema 校验（写坏清单 = 改坏门控输入）')
+section('8. 回写后原生底线校验（写坏清单 = 改坏门控输入）')
 
-const { validateArtifact } = require(pathx.join(SCRIPTS_DIR, 'services/schema-validator'))
+const { checkBugListData } = require(pathx.join(SCRIPTS_DIR, 'lib/contracts'))
 const wbDir = sandbox.storyDir('WB-S')
 fsx.mkdirSync(wbDir, { recursive: true })
 const wbPath = pathx.join(wbDir, 'bug-list.json')
@@ -204,7 +204,7 @@ fsx.writeFileSync(wbPath, JSON.stringify({ bugs: [{ bugId: '1', title: 'a', stat
 const wbList = JSON.parse(fsx.readFileSync(wbPath, 'utf-8'))
 wb.recordWriteback(wbList, '1', { kind: 'fixed', statusChanged: true, at: '2026-11-13T11:00:00Z' })
 fsx.writeFileSync(wbPath, JSON.stringify(wbList, null, 2) + '\n')
-ok('回写后仍通过 schema 校验', validateArtifact('WB-S', 'bug-list.json', wbDir).valid)
+ok('回写后仍通过底线校验', checkBugListData(JSON.parse(fsx.readFileSync(wbPath, 'utf-8'))).valid)
 ok('回写凭证可被回读', JSON.parse(fsx.readFileSync(wbPath, 'utf-8')).bugs[0].writeback.commentKind === 'fixed')
 
 // ════════════════════════════════════════════════════════════

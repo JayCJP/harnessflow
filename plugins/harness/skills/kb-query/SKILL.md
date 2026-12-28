@@ -1,126 +1,52 @@
 ---
 name: "kb-query"
-description: "渐进式分层知识库检索。三层检索：L1 overview关键词匹配定位域 → L2 meta.yaml精确筛选 → L3 按需加载文档。支持5种模式：需求拆解/技术方案/接口搜索/知识问答/技术栈与规范问答。自动触发：代码修改、需求分析、接口查找、技术方案、改bug、新增功能等场景。查找代码时应与 graphify 双源交叉验证（query/explain/path）。"
+description: "两步极速检索项目代码知识库（.docs/llm-knowledge/），并与 graphify 双源交叉验证。覆盖三类高频场景：业务需求对齐（术语/业务流/不变量/原型）、代码修改定位（需求→代码地图/历史踩坑/调用链）、工程规则与选型核对（rules.md）。自动触发：需求分析、任务拆解、改代码、修 Bug、代码审查、接口查找、技术方案设计。"
 ---
 
-# kb-query — 渐进式分层知识库检索（全局 Skill）
+# kb-query — 两步极速知识库检索
 
-"渐进式分层加载"检索策略。
-数据驱动：域列表和关键词从 `overview.md` + `meta.yaml` 动态获取，不硬编码。
+将原本多层跳转收敛为 **2 步精准命中**，兼顾**业务需求对齐**与**改码定位效率**。
 
----
+## 核心检索流程（2 步完成）
 
-## KB 根自动探测
+### Step 1: 读索引定位（1 次读盘）
 
-知识库根（KB root）按 `project_type` 决定，与 `kb-update.cjs` 的 `resolveKbRoot` 同款逻辑：
+读取 `.docs/llm-knowledge/kb.json`：
+- 用问题中的业务词或英文模块名匹配 `domains[].keywords` / `summary` / `paths`，收敛到 **1~2 个目标域**。
+- 同步识别目标域的 `doc`、`entryFiles` 及关联 `designDocs`。
 
-| project_type | KB root | meta.yaml 路径 |
-|-------------|---------|---------------|
-| frontend | `.docs/llm-knowledge/frontend/` | `.docs/llm-knowledge/frontend/meta.yaml` |
-| plugin / backend / library | `.docs/llm-knowledge/` | `.docs/llm-knowledge/meta.yaml` |
+> **遗留库降级**：若 `kb.json` 不存在，检查 `.docs/llm-knowledge/[frontend/]meta.yaml` + `overview.md`，沿用旧路径读取域文档并在输出末尾提示可用 `kb-init` 升级。
 
-多端项目可在端层下扩展 `h5/`、`miniprogram/` 等子目录。多候选时按「更像真正知识库根」打分择优：含 `business/` 子目录 +2、含 `overview.md` +1。AI 执行 L1/L2 前应先按上表定位 KB root，后续所有 `overview.md` / `meta.yaml` / 域文档路径都基于该 root 拼接，不再硬编码。
+### Step 2: 按任务模式精准加载（只读所需）
 
-> KB root = `.docs/llm-knowledge/frontend/`。
+| 任务模式 | 典型场景 | 加载文件（并行读盘） | 核心产出 |
+|---------|---------|---------------------|---------|
+| **A. 业务需求对齐** | Phase 0 需求分析、PRD 拆解、业务口径确认、验收标准设计 | `glossary.md` + `domains/<id>.md`（重点看 §1 术语、§2 业务流与不变量、§3 需求→代码地图）+ `domains/<id>.custom.md` / `custom/<id>/*.md`（若存在）+ 命中的 `design/` 原型文档 | 业务术语口径、不可破坏的不变量、双端差异、涉及页面/接口范围 |
+| **B. 代码修改定位** | Phase 1 任务规划、Phase 2 编码/修 Bug、Phase 3 代码审查 | `domains/<id>.md`（重点看 §3 代码地图、§4 历史踩坑与决策）+ `domains/<id>.custom.md` / `custom/<id>/*.md`（若存在）+ `rules.md` | 精确待改文件、历史同类 Bug 与防踩坑要点、Must/Never 约束 |
+| **C. 规则与选型核对** | 「用什么库」「怎么发请求」「命名/边界规范是什么」 | `rules.md`（必要时辅以 `changelog.md` 最近变更） | 明确选型结论、强约束与反模式 |
 
----
+## 双源交叉验证（kb-query ∥ graphify）
 
-## 双源交叉验证（kb-query ∥ graphify）— 查找代码辅助
+凡涉及**查找代码、评估改动影响面、排查 Bug 根因、审查副作用**，必须将 `kb-query` 与 `graphify` 并行使用：
 
-> 全局通用：在查找/定位代码时，**kb-query 应与 graphify 同时调用，双源交叉验证收敛**，不要只依赖单一检索方式（如仅 Explore agent 或仅文本搜索）。
+- **`kb-query`（业务语义层）**：回答「业务规则是什么、历史踩过什么坑、需求对应哪几个入口文件」。
+- **`graphify`（代码结构层）**：在目标仓库根目录存在 `graphify-out/graph.json` 时，并行运行 `graphify query "<英文标识符>"` / `explain "<模块>"` / `path "<API>" "<组件>"`，回答「谁调用了它、改了会波及谁」。
 
-### 为何双源并行
-- **kb-query**（本 skill）：业务语义层——按功能模块/接口名检索，拿到业务语义、候选文件、该域历史踩坑（`pitfalls.md`）。
-- **graphify**：结构层——`query "<报错信息/功能关键词>"` 拿结构视图，`explain "<模块>"` 理解职责，`path "<API>" "<渲染出口>"` 追数据流与调用链。
+| 交叉结果 | 处理动作 |
+|---------|---------|
+| 两者指向同一文件 | 高置信度，直接精读该文件 |
+| 仅 `kb-query` 命中 | 补跑 `graphify query` 或 LSP `findReferences` 查上游调用方 |
+| 仅 `graphify` 命中 | 说明知识库漏记该模块，以源码为准并在报告末尾提醒执行 `kb-update` |
+| 两者冲突 | **一律以源码为准**，明确标注知识库过期文件与差异，要求交付时同步 `kb-update` |
 
-两者互补：kb-query 的历史踩坑常直接命中同类历史 bug；graphify 的调用链常暴露「需求没提但被波及」的隐式路径。缺一路容易定位到表象而非根因。
+### 兜底策略
 
-### 交叉验证收敛规则
-| 情况 | 处理 |
-|------|------|
-| 两者指向同一文件 | 最高置信度，优先精读该文件 |
-| 仅 kb-query 命中 | graphify `query` 补调用方，bug 可能在上游 |
-| 仅 graphify 命中 | 知识库缺此模块，报告末尾建议 `kb-update` |
-| 两边冲突 | 以源码为准，标注知识库过期 |
+仅当 `kb-query` 与 `graphify` 均未命中具体文件时，再使用 `Grep` / `Glob` 精搜源码；避免跳过 `kb.json` 直接全仓盲搜，避免一次加载全部域文档。
 
-### 兜底
-- `search_content` + `search_file`：仅当上述两路都没定位到文件时使用。
+## 输出规范
 
----
-
-## 检索流程
-
-### L1: 全局总览匹配（始终执行）
-
-加载 `.docs/llm-knowledge/overview.md` 的「域地图」表。
-
-- 提取用户问题关键词
-- 与域地图的关键词列匹配 → 收敛到 1-2 个域
-- 无法匹配 → 返回概述，询问补充上下文
-
-### L2: meta.yaml 精确筛选
-
-加载 KB root 下的 `meta.yaml`。
-
-- 在匹配到的域配置中获取文件字段（`entry_files / files / stores / apis / components`，按项目类型而异）
-- 根据查询模式确定需加载的文档类型
-
-### L3: 按需加载
-
-| 模式 | 触发条件 | 加载文档 |
-|------|---------|---------|
-| **A-需求拆解** | PRD/需求分解为 Story | `overview.md` + `api.md` + `architecture.md` |
-| **B-技术方案** | 设计技术方案、评估改动 | `overview.md` + `pages.md` + `api.md` + `store.md` + `architecture.md` |
-| **C-接口搜索** | 查找特定 API | `api.md` → 未命中则 `search_content` |
-| **D-知识问答** | 业务概念、流程、字段含义 | `overview.md` → 按需 `architecture.md` / `pitfalls.md` / `custom/` |
-| **E-技术栈/规范问答** | 「这个库能不能用」「这种写法合规吗」 | `common/stack.md` + `common/conventions.md`（路径基于 KB root；SUMMARY 块是脚本抽的事实，ROLES 块是 AI 写的判断，CUSTOM 区是 AI/人工写的解释。分工：**ROLES** 回答「这个项目用什么做 X / 能不能引入 Y」，**CUSTOM** 回答「为什么选它 / 能不能升级」） |
-
-### L4: 深度搜索（兜底）
-
-- `search_content` 在 `src/` 搜索关键词
-- `search_file` 文件名模式匹配
-
----
-
-## 检索策略
-
-### ❌ 禁止
-- 一次加载所有域文档
-- 跳过 L1 overview 直接搜代码
-- 精准定位域后仍全量搜索
-
-### ✅ 必须
-- 始终先读 overview.md（路径基于 KB root 自动探测，前端项目在 `frontend/` 端层下）
-- meta.yaml 确认域后再加载域文档
-- 优先 `read_file` 读已生成文档，不命中才 `search_content`
-- 加载时说明命中了哪个域、哪种模式
-
----
-
-## 执行示例
-
-```
-用户: "1v1会话转接功能怎么实现的？"
-
-L1: overview.md → 关键词"会话""转接" → 命中 chat 域
-L2: meta.yaml → chat 域 apis: csReception, oneToOne
-L3: business/chat/architecture.md → 转接流程说明
-L4: search_content "transfer" → 补充接口细节
-
-输出: "TransferDialog → csReception.transferSession → WebSocket 通知刷新"
-```
-
-```
-用户: "帮我拆解需求：工单列表增加导出功能"
-
-L1: overview.md → 关键词"工单" → 命中 ticket 域
-L2: meta.yaml → ticket 域 apis/stores
-L3: business/ticket/overview.md + api.md + architecture.md
-→ 分析现有结构 → 拆解 Story
-
-输出:
-- Story 1: 导出 API
-- Story 2: 导出按钮组件
-- Story 3: 进度提示与下载
-- 涉及文件: [列表]
-```
+检索结果保持精炼，直接给出：
+1. **命中域与模式**（如 `命中域: order | 模式: B-代码修改定位`）
+2. **业务对齐要点**（相关术语、核心不变量、双端差异）
+3. **精准代码入口与影响面**（来自 `domains/<id>.md` ∥ `graphify` 交叉结论）
+4. **必避坑与约束**（来自 `domains/<id>.md §4` 与 `rules.md`）
