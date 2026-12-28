@@ -2,5 +2,13 @@
 
 | Hook | 事件 | matcher | 职责 |
 |---|---|---|---|
-| `session-start.js` | `SessionStart` | — | 注入活跃 Story 索引卡与 `harness.js next` 续跑命令 |
-| `guard.js` | `PreToolUse` | `write_to_file\|replace_in_file\|apply_patch\|Write\|Edit\|MultiEdit\|execute_command\|Bash\|PowerShell` | ① 禁止直接改写 `e2e-state.json` / `.active-story`（锚定放行 `harness.js`）<br>② 禁止直接手写 `open-questions.json` 的 `confirmation`<br>③ `.active-story` 激活且 `phase !== 2` 时禁止编辑 `src/`（文件工具含 `MultiEdit` + Shell 通道含 `PowerShell` / Windows `src\` / 多仓）<br>④ 跨 Phase 契约文件保护（Phase 3 放行 `tapd-writeback.js` 与 `harness.js amend-scope`）<br>⑤ 每次拒绝写入 `debug.jsonl`（`kind: 'hook_decision'`） |
+| `session-start.js` | `SessionStart` | — | 有活跃 Story 时注入索引卡与可直跑的 `harness.js next <storyId>` 续跑命令；无活跃工作流时静默输出 `{"continue":true}` 零噪音；检测到陈旧 `.active-story` 指针时提醒 `/end` |
+| `guard.js` | `PreToolUse` | `write_to_file\|replace_in_file\|apply_patch\|Write\|Edit\|MultiEdit\|execute_command\|Bash\|PowerShell` | ① 禁止直接改写 `e2e-state.json` / `.active-story`（锚定放行 `harness.js`）<br>② 禁止直接手写 `open-questions.json` 的 `confirmation`<br>③ `.active-story` 激活且 `phase !== 2` 时禁止编辑 `src/`（文件工具含 `MultiEdit` + Shell 通道含 `PowerShell` / 管道 / `cd src` 上下文 / `eslint --fix` / Windows `src\` / 多仓）<br>④ 跨 Phase 契约文件保护（Phase 3 放行 `tapd-writeback.js` 与 `harness.js amend-scope`）<br>⑤ 每次拒绝写入 `debug.jsonl`（`kind: 'hook_decision'`，含顶层 `source: 'guard.js'` 与 `phase`） |
+
+## 兼容输出协议（Claude Code + CodeBuddy Code）
+
+- **放行（Allow）**：`exit 0`，`stdout` 输出 `{"continue":true}`（不输出 `permissionDecision: "allow"`，把正常权限流交回宿主）。
+- **拒绝（Deny）**：
+  - **`stderr`**：输出完整中文原因 + 下一步可执行替代命令（Claude Code / CodeBuddy `exit 2` 协议下直达模型用于自纠）；
+  - **`stdout`**：同步输出标准 JSON `{ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..." } }`（**不设 `continue: false`**，只拦单次工具调用、不强停整个会话）；
+  - **退出码**：默认 `exit 2`（全版本宿主硬拦截）；设置 `HARNESS_HOOK_EXIT_MODE=json` 时可切为 `exit 0` 纯 JSON 模式。

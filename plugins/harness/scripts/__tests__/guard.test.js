@@ -11,6 +11,7 @@ const { makeSandbox, ok, section, summarize } = require('./_helpers')
 const sandbox = makeSandbox('harness-guard-')
 const SCRIPTS_DIR = path.join(__dirname, '..')
 const GUARD_JS = path.join(SCRIPTS_DIR, 'hooks', 'guard.js')
+const SESSION_START_JS = path.join(SCRIPTS_DIR, 'hooks', 'session-start.js')
 const HARNESS_JS = path.join(SCRIPTS_DIR, 'commands', 'harness.js')
 const TAPD_WB_JS = path.join(SCRIPTS_DIR, 'services', 'tapd-writeback.js')
 
@@ -22,9 +23,25 @@ const {
 const { ensureReposJson } = require(path.join(SCRIPTS_DIR, 'lib/repos'))
 const debugLog = require(path.join(SCRIPTS_DIR, 'lib/debug-log'))
 
-function runGuard (payload) {
+function runGuard (payload, extraEnv = {}) {
   const r = spawnSync(process.execPath, [GUARD_JS], {
     input: JSON.stringify(payload),
+    encoding: 'utf-8',
+    env: {
+      ...process.env,
+      CODEBUDDY_PROJECT_DIR: sandbox.root,
+      CLAUDE_PROJECT_DIR: sandbox.root,
+      ...extraEnv
+    }
+  })
+  let json = null
+  try { json = JSON.parse((r.stdout || '').trim()) } catch (e) {}
+  return { status: r.status, json, stdout: r.stdout, stderr: r.stderr }
+}
+
+function runSessionStart () {
+  const r = spawnSync(process.execPath, [SESSION_START_JS], {
+    input: '{}',
     encoding: 'utf-8',
     env: {
       ...process.env,
@@ -106,6 +123,18 @@ ok('Phase 0 PowerShell 写 e2e-state.json -> DENY',
   runGuard({ tool_name: 'PowerShell', tool_input: { command: `Set-Content "${statePath}" "{}"` } }).status === 2)
 ok('Phase 0 Bash git mv src/ -> DENY',
   runGuard({ tool_name: 'Bash', tool_input: { command: 'git mv src/App.vue src/Old.vue' } }).status === 2)
+ok('Phase 0 Bash 管道绕过 cat foo | tee src/App.vue -> DENY',
+  runGuard({ tool_name: 'Bash', tool_input: { command: 'cat foo | tee src/App.vue' } }).status === 2)
+ok('Phase 0 PowerShell 管道绕过 git diff | Out-File src\\a.js -> DENY',
+  runGuard({ tool_name: 'PowerShell', tool_input: { command: 'git diff | Out-File src\\a.js' } }).status === 2)
+ok('Phase 0 PowerShell Remove-Item src\\App.vue -> DENY',
+  runGuard({ tool_name: 'PowerShell', tool_input: { command: 'Remove-Item src\\App.vue' } }).status === 2)
+ok('Phase 0 Bash cd src && echo x > App.vue -> DENY',
+  runGuard({ tool_name: 'Bash', tool_input: { command: 'cd src && echo x > App.vue' } }).status === 2)
+ok('Phase 0 Bash cd src && cd .. && echo x > README.md -> ALLOW',
+  runGuard({ tool_name: 'Bash', tool_input: { command: 'cd src && cd .. && echo x > README.md' } }).status === 0)
+ok('Phase 0 Bash npx eslint src/ --fix -> DENY',
+  runGuard({ tool_name: 'Bash', tool_input: { command: 'npx eslint src/ --fix' } }).status === 2)
 ok('MultiEdit 写入 open-questions.json confirmation -> DENY',
   runGuard({ tool_name: 'MultiEdit', tool_input: { file_path: oqPath, edits: [{ old_string: '{}', new_string: '{"confirmation":{"answer":"ok"}}' }] } }).status === 2)
 
@@ -141,12 +170,66 @@ ok('Phase 3 授权调用 tapd-writeback.js --record -> ALLOW',
 ok('Phase 3 授权调用 harness.js amend-scope -> ALLOW',
   runGuard({ tool_name: 'Bash', tool_input: { command: `node "${HARNESS_JS}" amend-scope ${storyId} src/extra.js` } }).status === 0)
 
-// ── 6. debug.jsonl 留痕校验 ──
-section('6. guard.js 拒绝事件写入 debug.jsonl')
+// ── 6. 双通道兼容输出契约校验（Claude Code + CodeBuddy Code） ──
+section('6. 拒绝输出协议（stderr + 标准 JSON + 无 continue:false）')
+
+const denyRes = runGuard({ tool_name: 'Write', tool_input: { file_path: srcFile, content: 'x' } })
+const hso = denyRes.json && denyRes.json.hookSpecificOutput
+ok('默认拒绝返回 exit 2', denyRes.status === 2)
+ok('stderr 输出完整中文反馈与可执行命令',
+  denyRes.stderr.includes('BLOCKED:') && denyRes.stderr.includes('harness.js'),
+  denyRes.stderr)
+ok('stdout 为标准 hookSpecificOutput.permissionDecision=deny 且与 stderr 一致',
+  hso && hso.hookEventName === 'PreToolUse' && hso.permissionDecision === 'deny' &&
+  hso.permissionDecisionReason === denyRes.stderr.trim(),
+  denyRes.stdout)
+ok('stdout 不含 continue:false / stopReason / recordFailure（避免强停整个会话）',
+  denyRes.json && denyRes.json.continue === undefined && denyRes.json.stopReason === undefined && hso.recordFailure === undefined,
+  denyRes.stdout)
+
+const jsonModeRes = runGuard(
+  { tool_name: 'Write', tool_input: { file_path: srcFile, content: 'x' } },
+  { HARNESS_HOOK_EXIT_MODE: 'json' }
+)
+ok('HARNESS_HOOK_EXIT_MODE=json 返回 exit 0 + permissionDecision=deny',
+  jsonModeRes.status === 0 && jsonModeRes.json?.hookSpecificOutput?.permissionDecision === 'deny',
+  `status=${jsonModeRes.status} stdout=${jsonModeRes.stdout}`)
+
+// ── 7. debug.jsonl 留痕校验（含顶层 source 与 phase） ──
+section('7. guard.js 拒绝事件写入 debug.jsonl（含 source/phase）')
 
 const decisions = debugLog.read(storyId, { kind: 'hook_decision' })
 ok('debug.jsonl 已记录 hook_decision 拒绝详情', decisions.length > 0)
-ok('记录含 source/hook=guard.js 与 decision=deny',
-  decisions.every(d => d.data && d.data.hook === 'guard.js' && d.data.decision === 'deny'))
+ok('记录含顶层 source=guard.js 与 data.decision=deny',
+  decisions.every(d => d.source === 'guard.js' && d.data && d.data.hook === 'guard.js' && d.data.decision === 'deny'))
+ok('可按 phase=0 精准回放 guard 拒绝记录',
+  debugLog.read(storyId, { kind: 'hook_decision', phase: 0 }).length > 0)
+
+// ── 8. session-start.js 输出契约校验 ──
+section('8. session-start.js 零噪音 + 真实路径 + 陈旧指针提醒')
+
+// 活跃工作流场景
+const ssActive = runSessionStart()
+const ssCtx = ssActive.json?.hookSpecificOutput?.additionalContext || ''
+ok('有活跃工作流时返回 exit 0 且注入 SessionStart additionalContext',
+  ssActive.status === 0 && ssActive.json?.hookSpecificOutput?.hookEventName === 'SessionStart' && ssCtx.includes(storyId),
+  ssActive.stdout)
+ok('续跑指令使用真实绝对 harness.js 路径与真实 storyId（不含未展开占位）',
+  ssCtx.includes('harness.js" next ' + storyId) && !ssCtx.includes('${CLAUDE_PLUGIN_ROOT}') && !ssCtx.includes('<storyId>'),
+  ssCtx)
+
+// 陈旧指针场景（指向已完结 Story）
+writeStateFile(storyId, { storyId, phase: 5, status: 'completed' })
+const ssStale = runSessionStart()
+ok('陈旧 .active-story 指针输出清理提醒',
+  ssStale.status === 0 && (ssStale.json?.hookSpecificOutput?.additionalContext || '').includes('陈旧激活指针'),
+  ssStale.stdout)
+
+// 无活跃工作流且无指针 -> 零噪音
+clearActiveStory()
+const ssIdle = runSessionStart()
+ok('无活跃工作流时仅输出 {continue:true}，不注入 additionalContext',
+  ssIdle.status === 0 && ssIdle.json?.continue === true && ssIdle.json?.hookSpecificOutput === undefined,
+  ssIdle.stdout)
 
 summarize(sandbox)

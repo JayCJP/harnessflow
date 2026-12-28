@@ -14,22 +14,21 @@
  *     if (违规) {
  *       return {
  *         decision: 'deny',
- *         stopReason: '给 Agent 看的完整说明',
- *         reason: '一行原因',
- *         failure: { failureType, rootCause, resolution }
+ *         reason: 'BLOCKED: 给 AI 看的完整原因与下一步正确命令'
  *       }
  *     }
- *     return { decision: 'allow', additionalContext: 'guard passed' }
+ *     return { decision: 'allow' }
  *   })
  *
- * 说明:
- *   - **放行是默认与兜底**: 空 stdin、非 JSON stdin、handler 抛异常，全部输出
- *     { continue: true } 并 exit 0。Hook 的失效必须是"不拦"而不是"卡住主流程"。
- *   - **退出码是宿主契约**: 放行 exit 0，拒绝 exit 2（不是 1）。改动会让拦截静默失效。
- *   - deny 的 stopReason / failure 均为可选，调用方按需提供（如 `guard.js` 写保护拒绝带
- *     stopReason 与 reason）。
- *   - additionalContext 缺省时输出纯 { continue: true }，不塞空的 hookSpecificOutput，
- *     保证与改造前逐字节一致。
+ * 输出协议（同时兼容 Claude Code 与 CodeBuddy Code）:
+ *   - **放行（allow）**: exit 0，stdout 输出 `{ "continue": true }`（仅带 additionalContext 时附
+ *     `hookSpecificOutput`），绝不返回 `permissionDecision: "allow"` 以免绕过宿主正常权限流。
+ *     空 stdin、非 JSON stdin、handler 抛异常一律放行（Fail-Open，绝不卡死主流程）。
+ *   - **拒绝（deny）**:
+ *     1. `stderr` 输出面向 AI 的完整中文原因与纠偏命令（Claude Code / CodeBuddy exit 2 协议主反馈通道）；
+ *     2. `stdout` 同步输出标准 JSON `{ hookSpecificOutput: { hookEventName, permissionDecision: 'deny', permissionDecisionReason } }`
+ *        （**不设 `continue: false`**，只拦当前单次工具调用、引导 AI 自纠，不强行中止整个会话）；
+ *     3. 默认以 `exit 2` 退出，保证所有版本宿主都强制阻断；若设置 `HARNESS_HOOK_EXIT_MODE=json` 则以 `exit 0` 退出走纯 JSON 通道。
  *   - 只依赖 node 内建与零依赖底座（stdin.js），可被任何 hook 安全引用。
  *
  * @module hook-runner
@@ -72,32 +71,32 @@ function emitAllow (eventName, additionalContext) {
   process.exit(0)
 }
 
-/** 输出拒绝决策并退出（exit 2 是宿主约定的拦截码） */
+/** 输出拒绝决策并退出（双通道兼容 Claude Code 与 CodeBuddy Code） */
 function emitDeny (eventName, d) {
-  const hookSpecificOutput = {
-    hookEventName: eventName,
-    permissionDecision: 'deny',
-    permissionDecisionReason: d.reason || 'denied by harness hook'
+  const feedback = d.reason || d.stopReason || 'BLOCKED: denied by harness hook'
+  const out = {
+    hookSpecificOutput: {
+      hookEventName: eventName,
+      permissionDecision: 'deny',
+      permissionDecisionReason: feedback
+    }
   }
-  if (d.failure) hookSpecificOutput.recordFailure = d.failure
 
-  const out = { continue: false }
-  if (d.stopReason) out.stopReason = d.stopReason
-  out.hookSpecificOutput = hookSpecificOutput
-
+  // Claude Code / CodeBuddy exit 2 协议通过 stderr 将纠偏原因直接回传给模型；
+  // stdout 同步保留标准 hookSpecificOutput JSON（不含 continue: false，避免强停整个会话）。
+  console.error(feedback)
   console.log(JSON.stringify(out))
-  process.exit(2)
+  process.exit(process.env.HARNESS_HOOK_EXIT_MODE === 'json' ? 0 : 2)
 }
 
 /**
  * 运行一个 hook：解析输入 → 交给 handler → 渲染决策 → 退出
  *
- * @param {string} eventName - hook 事件名（PreToolUse / PostToolUse / SessionStart / Stop）
+ * @param {string} eventName - hook 事件名（PreToolUse / SessionStart）
  * @param {(ctx: {
  *   event: string, raw: Object, toolName: string, toolInput: Object,
  *   patchPaths: string[], filePath: string, filePaths: string[]
- * }) => ({ decision: 'allow'|'deny', additionalContext?: string,
- *          reason?: string, stopReason?: string, failure?: Object }|void)} handler
+ * }) => ({ decision: 'allow'|'deny', additionalContext?: string, reason?: string }|void)} handler
  *   返回决策；返回 undefined 视为放行。抛异常同样视为放行。
  * @returns {never}
  */

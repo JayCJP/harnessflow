@@ -14,11 +14,14 @@
 
 const path = require('path')
 const { runHook, WRITE_TOOLS, SHELL_TOOLS } = require('../lib/hook-runner')
+const { HARNESS_CMD, toPosix } = require('../lib/paths')
 const { ARTIFACT } = require('../lib/artifacts')
 const { isSrcFile } = require('../lib/repos')
 const { readActiveStory, readStateFile, isWorkflowTerminal } = require('../lib/story-state')
 const { getPhaseName } = require('../lib/phases')
 const debugLog = require('../lib/debug-log')
+
+const TAPD_WB_CMD = `node "${toPosix(path.resolve(__dirname, '..', 'services', 'tapd-writeback.js'))}"`
 
 /** 受保护的状态/指针文件 */
 const PROTECTED_STATE_FILES = [ARTIFACT.E2E_STATE, '.active-story']
@@ -35,18 +38,26 @@ const CONTRACT_WRITE_PHASES = {
   [ARTIFACT.GIT_SUBMIT]: [4]
 }
 
-/** shell 写意图模式（含重定向、Node fs 同步/异步写入、sed、文件操作、PowerShell 写入） */
+/** shell 写意图模式（含重定向、Node fs 同步/异步写入、sed/perl/python、文件操作、PowerShell 写入） */
 const WRITE_PATTERNS = [
   /(?:^|[^0-9])>\s*\S+/,
   /(?:writeFile|appendFile)(?:Sync)?\s*\(|createWriteStream/i,
   /\bsed\b[^|]*-i/i,
-  /\b(?:rm|mv|cp|del|move|copy)\b/i,
+  /\bperl\b[^|]*-[a-z]*i/i,
+  /\bpython3?\b[^|]*\bopen\s*\([^)]*['"][wa]/i,
+  /\b(?:rm|mv|cp|del|move|copy|touch|truncate)\b/i,
   /\btee\b/i,
-  /Set-Content|Add-Content|Out-File/i
+  /\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content)\b/i
 ]
 
-/** 针对 src/ 额外拦截的破坏性 git 写命令 */
-const SRC_GIT_WRITE_RE = /\bgit\s+(?:checkout|restore|apply|clean|reset|rm|mv)\b/i
+/** 针对 src/ 额外拦截的写命令（破坏性 git 命令 + eslint --fix） */
+const SRC_EXTRA_WRITE_RE = /\bgit\s+(?:checkout|restore|apply|clean|reset|rm|mv|revert|cherry-pick)\b|\beslint\b[^|]*--fix\b/i
+
+/** 切换进 src/ 目录的命令模式（用于防范 `cd src && echo x > App.vue` 绕过） */
+const CD_INTO_SRC_RE = /^\s*(?:cd|Set-Location|sl|pushd)\b[^\r\n]*(?:^|[\s"'\\/])src(?:[\\/]|["'\s]|$)/i
+
+/** 切离 src/ 目录的命令模式 */
+const CD_OTHER_RE = /^\s*(?:cd|Set-Location|sl|pushd|popd)\b/i
 
 /** 纯只读命令前缀（避免 grep "a > b" src/foo.js 这类误杀） */
 const READ_ONLY_CMD_RE = /^\s*(?:grep|rg|findstr|ls|dir|cat|type|head|tail|wc|git\s+(?:status|diff|log|show|blame|ls-files))\b/i
@@ -74,7 +85,8 @@ function isCleanAuthorized (segment, authRe) {
 }
 
 function splitShellSegments (command) {
-  return String(command || '').split(/\s*(?:&&|\|\||;|\r?\n)\s*/).filter(Boolean)
+  // 同时切分 && / || / ; / 换行 / 单管道 |，防止 `cat foo | tee src/App.vue` 被段首 cat 误放行
+  return String(command || '').split(/\s*(?:&&|\|\||\||;|\r?\n)\s*/).filter(Boolean)
 }
 
 function hasShellWriteIntent (segment) {
@@ -105,13 +117,16 @@ function getActiveContext () {
   return { storyId: active.storyId, phase: Number(state.phase), state }
 }
 
-function denyAndLog (storyId, payload, decision) {
+function denyAndLog (storyId, payload, reason) {
   debugLog.record(storyId, 'hook_decision', {
     hook: 'guard.js',
     decision: 'deny',
     ...payload
+  }, {
+    source: 'guard.js',
+    phase: payload.currentPhase != null ? payload.currentPhase : null
   })
-  return { decision: 'deny', ...decision }
+  return { decision: 'deny', reason }
 }
 
 runHook('PreToolUse', ctx => {
@@ -136,23 +151,18 @@ runHook('PreToolUse', ctx => {
       if (protectedName) {
         return denyAndLog(
           extractStoryIdFromPath(fp) || (active && active.storyId),
-          { channel: 'file-tool', reason: 'state_file_violation', tool: toolName, targetFile: protectedName, filePath: fp },
-          {
-            stopReason: `BLOCKED: 禁止直接写入 ${protectedName}。工作流状态只能通过 harness.js 脚本更新。`,
-            reason: `State file protection: ${protectedName} can only be updated by harness.js`
-          }
+          { channel: 'file-tool', reason: 'state_file_violation', tool: toolName, targetFile: protectedName, filePath: fp, currentPhase: active ? active.phase : null },
+          `BLOCKED: 禁止直接写入 ${protectedName}。请改用工作流脚本操作状态，例如 ${HARNESS_CMD} status / next / advance / end。`
         )
       }
 
       // 2. open-questions.json 的 confirmation 字段写保护（防 AI 自答过门）
       if (isOpenQuestionsPath(fp) && /"confirmation"\s*:/.test(writtenContent)) {
+        const sid = extractStoryIdFromPath(fp) || (active && active.storyId) || '<storyId>'
         return denyAndLog(
           extractStoryIdFromPath(fp) || (active && active.storyId),
-          { channel: 'file-tool', reason: 'open_questions_confirmation_violation', tool: toolName, filePath: fp },
-          {
-            stopReason: 'BLOCKED: 禁止直接向 open-questions.json 写入 confirmation 字段。用户确认后必须通过 harness.js confirm 落账。',
-            reason: 'open-questions confirmation can only be written via harness.js confirm'
-          }
+          { channel: 'file-tool', reason: 'open_questions_confirmation_violation', tool: toolName, filePath: fp, currentPhase: active ? active.phase : null },
+          `BLOCKED: 禁止直接向 open-questions.json 写入 confirmation 字段。拿到用户答复后请执行 ${HARNESS_CMD} confirm ${sid} --qid <Q-N> --answer "<用户原话>"（或 --accept / --accept-all）。`
         )
       }
 
@@ -161,13 +171,13 @@ runHook('PreToolUse', ctx => {
 
       // 3. 非 Phase 2 禁写 src/（传入 active.storyId 支持多仓 + conservative 保守拦截未注册副仓）
       if (active.phase !== 2 && isSrcFile(fp, active.storyId, { conservative: true })) {
+        const nextCmd = active.phase < 2
+          ? `请先完成当前阶段产出并通过 ${HARNESS_CMD} advance ${active.storyId} ${active.phase + 1} 推进到 Phase 2`
+          : `如需改代码请先执行 ${HARNESS_CMD} fix-loop ${active.storyId} 或 ${HARNESS_CMD} rollback ${active.storyId} 2`
         return denyAndLog(
           active.storyId,
           { channel: 'file-tool', reason: 'src_write_outside_dev_phase', tool: toolName, filePath: fp, currentPhase: active.phase },
-          {
-            stopReason: `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止编辑 src/。必须先通过 harness.js advance 推进到 Phase 2 代码开发阶段。`,
-            reason: `HARNESS MODE: cannot edit src/ during Phase ${active.phase}`
-          }
+          `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止编辑 src/。${nextCmd}（退出工作流可执行 ${HARNESS_CMD} end）。`
         )
       }
 
@@ -182,17 +192,14 @@ runHook('PreToolUse', ctx => {
           const allowed = CONTRACT_WRITE_PHASES[fileName]
           if (!allowed.includes(active.phase)) {
             const extraHint = (fileName === ARTIFACT.TASK_DAG_JSON && active.phase === 3)
-              ? '（Phase 3 补齐范围外文件请使用 harness.js amend-scope）'
+              ? `；Phase 3 补齐范围外文件请执行 ${HARNESS_CMD} amend-scope ${active.storyId} <files...>`
               : (fileName === ARTIFACT.BUG_LIST && active.phase === 3)
-                  ? '（Phase 3 登记回写凭证请使用 tapd-writeback.js --record）'
+                  ? `；Phase 3 登记 TAPD 回写凭证请执行 ${TAPD_WB_CMD} ${active.storyId} --record <bugId> --kind fixed`
                   : ''
             return denyAndLog(
               active.storyId,
               { channel: 'file-tool', reason: 'cross_phase_contract_violation', tool: toolName, fileName, filePath: fp, currentPhase: active.phase, allowedPhases: allowed },
-              {
-                stopReason: `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止直接修改 ${fileName}（仅允许 Phase ${allowed.join('/')} 写入）${extraHint}。`,
-                reason: `Cross-phase contract protection: ${fileName} locked in Phase ${active.phase}`
-              }
+              `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止直接修改 ${fileName}（仅允许 Phase ${allowed.join('/')} 写入${extraHint}）。`
             )
           }
         }
@@ -205,18 +212,23 @@ runHook('PreToolUse', ctx => {
   // ─── B. Shell 工具通道（Bash / PowerShell / execute_command） ──
   const command = String(toolInput.command || '')
   const segments = splitShellSegments(command)
+  let inSrcDir = false
 
   for (const seg of segments) {
+    if (CD_INTO_SRC_RE.test(seg)) {
+      inSrcDir = true
+      continue
+    } else if (CD_OTHER_RE.test(seg)) {
+      inSrcDir = false
+    }
+
     // 1. 状态文件与激活指针保护
     const mentionedState = PROTECTED_STATE_FILES.find(pf => seg.includes(pf))
     if (mentionedState && !isCleanAuthorized(seg, AUTH_HARNESS_RE) && hasShellWriteIntent(seg)) {
       return denyAndLog(
         extractStoryIdFromPath(seg) || (active && active.storyId),
-        { channel: 'shell', reason: 'state_file_violation', tool: toolName, command, targetFile: mentionedState },
-        {
-          stopReason: `BLOCKED: 禁止通过 shell 命令写入 ${mentionedState}。工作流状态只能通过 harness.js 脚本更新。`,
-          reason: `State file protection (shell): ${mentionedState} can only be mutated by harness.js`
-        }
+        { channel: 'shell', reason: 'state_file_violation', tool: toolName, command, targetFile: mentionedState, currentPhase: active ? active.phase : null },
+        `BLOCKED: 禁止通过 shell 写入 ${mentionedState}。工作流状态只能通过 ${HARNESS_CMD} 更新。`
       )
     }
 
@@ -225,31 +237,29 @@ runHook('PreToolUse', ctx => {
         !isCleanAuthorized(seg, AUTH_CONFIRM_RE) &&
         !isCleanAuthorized(seg, AUTH_HARNESS_RE) &&
         hasShellWriteIntent(seg)) {
+      const sid = extractStoryIdFromPath(seg) || (active && active.storyId) || '<storyId>'
       return denyAndLog(
         extractStoryIdFromPath(seg) || (active && active.storyId),
-        { channel: 'shell', reason: 'open_questions_shell_violation', tool: toolName, command },
-        {
-          stopReason: 'BLOCKED: 禁止通过 shell 修改 open-questions.json。用户确认请使用 harness.js confirm。',
-          reason: 'open-questions shell write blocked'
-        }
+        { channel: 'shell', reason: 'open_questions_shell_violation', tool: toolName, command, currentPhase: active ? active.phase : null },
+        `BLOCKED: 禁止通过 shell 修改 open-questions.json。用户确认请执行 ${HARNESS_CMD} confirm ${sid} --qid <Q-N> --answer "<用户原话>"（或 --accept / --accept-all）。`
       )
     }
 
     if (!active) continue
 
-    // 3. 非 Phase 2 禁写 src/（兼容 Unix / 与 Windows \，拦截 fs 写入、重定向、mv/cp/rm/del 及破坏性 git 命令）
+    // 3. 非 Phase 2 禁写 src/（兼容 Unix / 与 Windows \、管道、PowerShell、cd src 上下文、破坏性 git 与 eslint --fix）
+    const targetsSrc = (/(?:^|[\s"'\\/])src[\\/]/i.test(seg) || inSrcDir) && !seg.includes('.codebuddy')
     if (active.phase !== 2 &&
-        /(?:^|[\s"'\\/])src[\\/]/i.test(seg) &&
-        !seg.includes('.codebuddy') &&
+        targetsSrc &&
         !isCleanAuthorized(seg, AUTH_HARNESS_RE) &&
-        (hasShellWriteIntent(seg) || SRC_GIT_WRITE_RE.test(seg))) {
+        (hasShellWriteIntent(seg) || SRC_EXTRA_WRITE_RE.test(seg))) {
+      const nextCmd = active.phase < 2
+        ? `请先推进到 Phase 2（${HARNESS_CMD} advance ${active.storyId} ${active.phase + 1}）`
+        : `如需改代码请先执行 ${HARNESS_CMD} fix-loop ${active.storyId} 或 ${HARNESS_CMD} rollback ${active.storyId} 2`
       return denyAndLog(
         active.storyId,
         { channel: 'shell', reason: 'src_write_outside_dev_phase', tool: toolName, command, currentPhase: active.phase },
-        {
-          stopReason: `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止通过 shell 修改 src/。`,
-          reason: `HARNESS MODE (shell): cannot modify src/ during Phase ${active.phase}`
-        }
+        `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止通过 shell 修改 src/。${nextCmd}（退出工作流可执行 ${HARNESS_CMD} end）。`
       )
     }
 
@@ -262,13 +272,15 @@ runHook('PreToolUse', ctx => {
       if (fileName === ARTIFACT.BUG_LIST && active.phase === 3 && isCleanAuthorized(seg, AUTH_TAPD_WB_RE)) continue
       if (fileName === ARTIFACT.TASK_DAG_JSON && active.phase === 3 && isCleanAuthorized(seg, AUTH_AMEND_SCOPE_RE)) continue
       if (hasShellWriteIntent(seg)) {
+        const extraHint = (fileName === ARTIFACT.TASK_DAG_JSON && active.phase === 3)
+          ? `；补齐范围请执行 ${HARNESS_CMD} amend-scope ${active.storyId} <files...>`
+          : (fileName === ARTIFACT.BUG_LIST && active.phase === 3)
+              ? `；登记回写凭证请执行 ${TAPD_WB_CMD} ${active.storyId} --record <bugId> --kind fixed`
+              : ''
         return denyAndLog(
           active.storyId,
           { channel: 'shell', reason: 'cross_phase_contract_violation', tool: toolName, command, fileName, currentPhase: active.phase },
-          {
-            stopReason: `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止通过 shell 修改 ${fileName}。`,
-            reason: `Cross-phase contract protection (shell): ${fileName} locked in Phase ${active.phase}`
-          }
+          `BLOCKED: 当前处于 Phase ${active.phase} (${getPhaseName(active.phase)})，禁止通过 shell 修改 ${fileName}（仅允许 Phase ${allowed.join('/')} 写入${extraHint}）。`
         )
       }
     }
