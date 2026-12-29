@@ -1,72 +1,86 @@
 ---
 name: "kb-init"
-description: "初始化、全量重建或单域刷新项目代码知识库（.docs/llm-knowledge/）。纯 AI 驱动，零脚本，一次产出机器可读索引 kb.json、全局规则 rules.md、业务术语表 glossary.md、单域高密度文档 domains/<id>.md 与变更总结账本 changelog.md。触发词：初始化知识库、kb-init、生成知识库文档、gen-docs、重建知识库、刷新规则"
+description: "按端层目录（.docs/llm-knowledge/frontend/ 或 backend/）初始化、全量重建或单域刷新项目代码知识库。纯 AI 驱动，零脚本，一次产出端层唯一索引 kb.json、全局规则 rules.md、业务术语表 glossary.md、单域高密度文档 domains/<id>.md 与变更总结账本 changelog.md。触发词：初始化知识库、kb-init、生成知识库文档、gen-docs、重建知识库、刷新规则"
 ---
 
-# kb-init — 项目代码知识库初始化与文档生成
+# kb-init — 按端层分目录的项目代码知识库初始化
 
 以「**代码更改效率 / 业务需求对齐 / 代码更改总结**」三大目标构建轻量高密度知识库，**纯 AI 驱动、零脚本**。
 
 ## 核心原则
 
-- **环境是一手真相源**：只沉淀从配置文件与目录树里看不出来的知识——业务术语、业务不变量、需求→代码映射、架构决策与踩坑、Must/Never 强约束。不抄全量 `package.json` 依赖清单，不复制 ESLint/Prettier 完整规则。
-- **单域单文件（Co-location）**：每个业务域收敛为 1 份 `domains/<id>.md`（≤150 行），让业务流、代码入口与历史踩坑同屏命中，消除跨 8~9 个碎片文档的跳转与漏读。
-- **人工内容零冲突**：手工补充放独立只读位置——单文件 `domains/<id>.custom.md` 或多主题目录 `custom/<id>/*.md`（AI 只读不改），彻底替代 `<!-- CUSTOM:START -->` 块级合并。
-- **统一扁平布局**：所有项目类型（前端/后端/插件/库）统一落盘 `.docs/llm-knowledge/`；多端差异（PC / H5 / 小程序）直接写在域文档与 `paths[]` 中。
+- **按端层目录区分**：统一落盘 `.docs/llm-knowledge/<layer>/`，按前后端区分 `frontend/` 与 `backend/`；纯前端仓只建 `frontend/`，纯后端仓只建 `backend/`，前后端同仓（全栈 / Monorepo）则并存两个独立同构目录。PC / H5 / 小程序等多端差异写在 `frontend/domains/<id>.md` 与 `paths[]` 中，不再在 `frontend/` 下再套端目录。
+- **环境是一手真相源**：只沉淀从配置文件与目录树里看不出来的知识——业务术语、业务不变量、需求→代码映射、架构决策与踩坑、Must/Never 强约束。不抄全量依赖清单，不复制完整 Lint/格式化规则。
+- **单域单文件（Co-location）**：每个业务域收敛为 1 份 `domains/<id>.md`（≤150 行），让业务流、代码入口与历史踩坑同屏命中，消除多文件跳转与漏读。
+- **人工内容零冲突**：手工补充放独立只读位置——单文件 `domains/<id>.custom.md` 或多主题目录 `custom/<id>/*.md`（AI 只读不改）。
 
 ## 知识库目录结构
 
 ```text
 .docs/llm-knowledge/
-├── kb.json                   # 机器可读唯一索引（路由、关键词、源码路径、git.hash、原型索引）
-├── rules.md                  # 全局工程规则（≤80 行，Phase 2/3 自动注入 prompt）
-├── glossary.md               # 全局业务术语与跨模块核心状态机（业务需求对齐锚点）
-├── changelog.md              # 结构化代码更改总结账本（倒序，kb-update 持续追加）
-├── domains/
-│   ├── <id>.md               # 单域高密度文档（≤150 行）
-│   └── <id>.custom.md        # 人工维护补充（单文件形式，可选，AI 永不覆盖）
-├── custom/<id>/*.md          # 人工维护多主题专题文档（可选，AI 永不覆盖）
-└── design/<id>/*.md          # 原型分析与对接方案归档
+├── frontend/                     # 前端知识库（纯前端仓仅建此目录）
+│   ├── kb.json                   # 机器可读唯一索引（layer/project/git/domains/designDocs）
+│   ├── rules.md                  # 端层全局工程规则（≤80 行，Phase 2/3 自动注入 prompt）
+│   ├── glossary.md               # 端层业务术语与跨模块核心状态机（业务需求对齐锚点）
+│   ├── changelog.md              # 结构化代码更改总结账本（倒序，kb-update 持续追加）
+│   ├── domains/
+│   │   ├── <id>.md               # 单域高密度文档（≤150 行）
+│   │   └── <id>.custom.md        # 人工维护补充（单文件形式，可选，AI 永不覆盖）
+│   ├── custom/<id>/*.md          # 人工维护多主题专题文档（可选，AI 永不覆盖）
+│   └── design/<id>/*.md          # 原型分析与对接方案归档
+└── backend/                      # 后端知识库（同构结构，纯后端或全栈同仓按需创建）
+    ├── kb.json
+    ├── rules.md
+    ├── glossary.md
+    ├── changelog.md
+    ├── domains/
+    ├── custom/
+    └── design/
 ```
 
 ## 运行模式
 
 | 模式 | 触发方式 | 执行范围 |
 |------|---------|---------|
-| **全量初始化 / 重建** | 默认（初始化知识库 / 生成知识库文档） | 扫描项目 → 确认域 → 生成 `kb.json`、`rules.md`、`glossary.md`、`domains/<id>.md`、`changelog.md` |
-| **单域刷新** | 指定 `<domain_id>` | 仅重扫该域源码，重写 `domains/<id>.md` 并更新 `kb.json` 对应条目 |
-| **规则刷新** | `--refresh-rules` / 刷新技术栈与规则 | 仅重读项目配置与核心架构，刷新 `rules.md` 并向 `changelog.md` 记录变更 |
-| **旧库迁移升级** | `--migrate` 或检测到 `[frontend/]meta.yaml` | 无损吸收旧库资产（ROLES / CUSTOM / pitfalls / custom/*.md / design/*.md）并收敛为新版结构 |
+| **全量初始化 / 重建** | 默认（初始化知识库 / 可附 `--layer=frontend\|backend`） | 识别端层 → 扫描源码 → 确认域 → 生成 `<layer>/{kb.json,rules.md,glossary.md,domains/<id>.md,changelog.md}` |
+| **单域刷新** | 指定 `<domain_id>`（全栈仓可附 `--layer`） | 仅重扫该域源码，重写 `<layer>/domains/<id>.md` 并更新 `<layer>/kb.json` 对应条目 |
+| **规则刷新** | `--refresh-rules` / 刷新技术栈与规则 | 仅重读项目配置与核心架构，刷新 `<layer>/rules.md` 并向 `<layer>/changelog.md` 记录变更 |
 
 ---
 
 ## 执行步骤
 
-### Step 1: 快速勘测项目（并行读盘）
+### Step 1: 识别端层并快速勘测项目（并行读盘）
 
 并行读取以下一手来源（不存在则跳过）：
-- 顶层目录与源码根（如 `src/`、`plugins/`、`packages/`）
-- `package.json` / `pyproject.toml` / `go.mod` / `pom.xml`
+- 顶层目录与源码根（如 `src/`、`apps/web/`、`apps/server/`、`cmd/`、`internal/`、`packages/`）
+- `package.json` / `pyproject.toml` / `go.mod` / `pom.xml` / `Cargo.toml`
 - 项目指令文件（`CODEBUDDY.md` / `AGENTS.md` / `CLAUDE.md` / `README.md`）
-- 关键工程配置（`vite.config.*` / `tsconfig.json` / `eslint.config.*`）
+- 关键工程配置（`vite.config.*` / `tsconfig.json` / `eslint.config.*` / 服务端框架配置）
 - 当前 `git rev-parse HEAD`
 
 > 全局个人规则（如 `~/.codebuddy/CODEBUDDY.md`）由宿主自动注入，不重复抄入项目知识库。
 
-划分 **3~10 个核心业务域 / 功能模块**（忽略 `node_modules`、`dist`、`vendor`、`assets`、`__tests__` 等噪音目录）。若存在歧义或业务划分边界不清，先向用户简短确认域清单；若边界清晰直接继续。
+1. **确定端层 `<layer>`**：
+   - 前端项目（Vue / React / Next / Nuxt / 小程序 / H5 / Web）→ `frontend`；
+   - 后端项目（Node / Java / Go / Python / Rust 服务端）→ `backend`；
+   - 前后端同仓（Monorepo / 全栈仓）→ 分别初始化 `frontend/` 与 `backend/`，各自设置对应的 `sourceRoot`（如 `apps/web/src` 与 `apps/server/src`）；
+   - 工具库/插件仓 → 按主语言与团队归属选 `frontend` 或 `backend`（或按用户显式指定的 `<layer>`）。
+2. **划分业务域**：在当前端层下划分 **3~10 个核心业务域 / 功能模块**（忽略 `node_modules`、`dist`、`vendor`、`assets`、`__tests__`、`tests` 等噪音目录，避免建按平台命名的空壳域如 `pc` / `h5`）。若业务划分边界有歧义，先向用户简短确认域清单；边界清晰则直接继续。
 
-**完成标准**：明确 `projectType`（`frontend | backend | plugin | library | monorepo`）、`sourceRoot`、真实存在的域清单与当前 `git.hash`。
+**完成标准**：明确 `layer`、`sourceRoot`、真实存在的域清单与当前 `git.hash`。
 
-### Step 2: 写入 `kb.json`（唯一索引）
+### Step 2: 写入 `.docs/llm-knowledge/<layer>/kb.json`（唯一索引）
 
 ```json
 {
-  "version": 2,
+  "version": 3,
+  "layer": "frontend",
   "project": {
     "name": "<项目名>",
     "type": "frontend",
     "sourceRoot": "src",
-    "summary": "一句话说明项目定位与核心业务"
+    "summary": "一句话说明该端层定位与核心业务"
   },
   "git": {
     "hash": "<当前 HEAD 完整 hash>",
@@ -87,11 +101,18 @@ description: "初始化、全量重建或单域刷新项目代码知识库（.do
 }
 ```
 
-**完成标准**：每个域的 `paths` 与 `entryFiles` 均为仓库相对正斜杠路径且在磁盘真实存在；`keywords` 同时覆盖中文业务词与英文代码模块名。
+**完成标准**：
+- `layer` 与目录名完全一致（如 `frontend` / `backend`）；
+- 每个域的 `paths` 与 `entryFiles` 均为**仓库根相对正斜杠路径**且在磁盘真实存在（禁止省略 `src/` 等前缀）；
+- `doc` 与 `designDocs[].path` 为**相对于 `.docs/llm-knowledge/<layer>/`** 的正斜杠路径；
+- `keywords` 同时覆盖中文业务词与英文代码模块名。
 
-### Step 3: 写入 `rules.md`（≤80 行，Phase 2/3 自动注入）
+### Step 3: 写入 `.docs/llm-knowledge/<layer>/rules.md`（≤80 行，Phase 2/3 自动注入）
 
-`rules.md` 会被 `kb-profile.js` 直接截取注入 Phase 2/3（整段预算 800 字符），因此**必须极高信噪比、高优先级放最前**：
+`rules.md` 会被 `kb-profile.js` 直接读取注入 Phase 2/3（所有仓与端层合计硬预算 800 字符），因此**必须极高信噪比、高优先级放最前**：
+
+- **前端（`frontend/rules.md`）侧重**：开发/检查/测试命令、框架/状态/UI/请求选型、PC/H5 双端边界、Must/Never 强约束、目录分层依赖。
+- **后端（`backend/rules.md`）侧重**：启动/迁移/测试命令、框架/ORM/鉴权/日志/事务约定、错误码与响应契约、Must/Never 强约束、模块分层边界。
 
 ```markdown
 # 工程规则与技术约束
@@ -114,9 +135,9 @@ description: "初始化、全量重建或单域刷新项目代码知识库（.do
 
 **完成标准**：行数 ≤80 行；每条约束均可直接指导改码或拦截错误，无大段依赖列表、无空泛废话。
 
-### Step 4: 写入 `glossary.md`（业务需求对齐锚点）
+### Step 4: 写入 `.docs/llm-knowledge/<layer>/glossary.md`（业务需求对齐锚点）
 
-聚焦跨业务域共享的核心实体、易混淆术语与主状态机（若项目为纯工具库/插件，则记录核心领域概念与状态机）：
+聚焦跨业务域共享的核心实体、易混淆术语与主状态机：
 
 ```markdown
 # 业务术语与核心状态机
@@ -132,9 +153,9 @@ description: "初始化、全量重建或单域刷新项目代码知识库（.do
 
 **完成标准**：每条术语绑定真实代码标识或文件路径，无凭空捏造的实体。
 
-### Step 5: 逐域生成 `domains/<id>.md`（每份 ≤150 行）
+### Step 5: 逐域生成 `.docs/llm-knowledge/<layer>/domains/<id>.md`（每份 ≤150 行）
 
-读完该域入口文件、关键 API、Store 与路由后，按以下固定 5 节生成（若存在 `domains/<id>.custom.md` 或 `custom/<id>/*.md`，先读它们吸收人工背景但**绝不修改或删除**）：
+读完该域入口文件、关键 API、Store/Service 与路由后，按以下固定 5 节生成（若存在 `domains/<id>.custom.md` 或 `custom/<id>/*.md`，先读它们吸收人工背景但**绝不修改或删除**）：
 
 ```markdown
 # <域中文名>（<id>）
@@ -144,12 +165,12 @@ description: "初始化、全量重建或单域刷新项目代码知识库（.do
 - 域内术语 / 枚举：关键状态值、业务口径（如 `status=2` 表示「待审核」）
 
 ## 2. 核心业务流与不变量
-- 主流程：`页面触发 → Store/Composable → API → 状态变更/副作用`
-- 业务不变量（不可破坏）：列出权限、校验、双端（PC/H5）差异、数据兼容口径
+- 主流程：`入口触发 → 业务逻辑（Store/Composable/Service）→ 外部接口/存储 → 状态变更与副作用`
+- 业务不变量（不可破坏）：列出权限、校验、双端（PC/H5）或上下游契约差异、数据兼容口径
 
 ## 3. 需求 → 代码地图
-| 功能点 / 页面 | 入口文件 | 核心 API / Store | 关键依赖 / 被谁引用 |
-|--------------|---------|-----------------|-------------------|
+| 功能点 / 页面 / 接口 | 入口文件 | 核心依赖（API / Store / Service） | 关键引用方 |
+|---------------------|---------|----------------------------------|----------|
 | 列表筛选与导出 | `src/views/order/List.vue` | `orderApi.list` / `useOrderStore` | `ExportDialog.vue` |
 
 ## 4. 历史踩坑与架构决策（Pitfalls & ADRs）
@@ -160,11 +181,11 @@ description: "初始化、全量重建或单域刷新项目代码知识库（.do
 - （由 `kb-update` 归档原型文档后自动补充链接）
 ```
 
-**完成标准**：每个域生成 1 份 ≤150 行的 `domains/<id>.md`，所有文件路径均经过核实存在。
+**完成标准**：每个域生成 1 份 ≤150 行的 `<layer>/domains/<id>.md`，所有文件路径均经过核实存在。
 
-### Step 6: 初始化 `changelog.md`
+### Step 6: 初始化 `.docs/llm-knowledge/<layer>/changelog.md`
 
-若 `.docs/llm-knowledge/changelog.md` 不存在，创建首条基线记录（已存在则保留历史不动）：
+若 `.docs/llm-knowledge/<layer>/changelog.md` 不存在，创建首条基线记录（已存在则保留历史不动）：
 
 ```markdown
 # 代码更改总结账本
@@ -173,24 +194,11 @@ description: "初始化、全量重建或单域刷新项目代码知识库（.do
 
 ## YYYY-MM-DD | init | 全项目
 - **类型**：docs | **基线 Commit**：`<short-hash>`
-- **业务变更**：初始化代码知识库，建立 N 个业务域映射、全局术语表与工程规则
-- **代码与契约影响**：新增 `.docs/llm-knowledge/{kb.json,rules.md,glossary.md,domains/*.md}`
+- **业务变更**：初始化 `<layer>` 代码知识库，建立 N 个业务域映射、全局术语表与工程规则
+- **代码与契约影响**：新增 `.docs/llm-knowledge/<layer>/{kb.json,rules.md,glossary.md,domains/*.md}`
 - **经验沉淀**：已提取核心命令、Must/Never 约束与域内不变量
 ```
 
 ### Step 7: 收尾汇报
 
-向用户输出简洁清单：知识库根路径、已建域数量、关键规则条数、发现的遗留盲区（如未明确业务口径的模块，可放入 `domains/<id>.custom.md` 或 `custom/<id>/*.md` 补充）。
-
----
-
-## 旧版知识库迁移升级（检测到 `[frontend/]meta.yaml` 时）
-
-当项目已存在旧版多文件知识库（如 `.docs/llm-knowledge/frontend/`）时，按以下无损收敛流程迁移，**绝不丢失人工资产**：
-
-1. **提取规则**：将旧 `common/stack.md` 的 `ROLES`（角色表 + 必须/禁止）与 `common/conventions.md` 的 `CUSTOM` 归纳压缩进新版 `rules.md`（≤80 行），丢弃 `SUMMARY` 中的全量 npm 依赖表。
-2. **清洗空壳域**：过滤仅有默认 6 行 `custom/README.md` 且无实质文档的误识别目录（如 `h5/`、`pc/` 空壳），只保留真实业务域。
-3. **收敛域文档**：把每域的 `overview.md` + `architecture.md` + `pages.md` + `api.md` + `store.md` + `pitfalls.md` 提炼为 1 份 `domains/<id>.md`（≤150 行），优先保留业务不变量、需求→代码地图与 `pitfalls.md` 全部历史踩坑。
-4. **无损保留人工与设计文档**：将非空模板的 `business/<id>/custom/*.md` 原样迁入 `custom/<id>/`，将 `business/<id>/design/*.md` 原样迁入 `design/<id>/`，并在 `kb.json#designDocs` 与对应 `domains/<id>.md §5` 建立索引。
-5. **沉淀术语与基线**：从旧域文档与设计文档提取跨模块业务术语和状态机写入 `glossary.md`；从旧 `log.md` 提炼最近 3~5 条核心交付摘要作为 `changelog.md` 起点。
-6. **旧目录处置**：迁移确认无误后提示用户决定是否删除旧 `frontend/` 目录与 `templates/`（不经确认不自动删旧目录）。
+向用户输出简洁清单：端层知识库根路径（`.docs/llm-knowledge/<layer>/`）、已建域数量、关键规则条数、发现的遗留盲区（建议人工补充到 `domains/<id>.custom.md` 或 `custom/<id>/*.md`）。

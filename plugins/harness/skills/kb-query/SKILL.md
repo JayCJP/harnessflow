@@ -1,27 +1,27 @@
 ---
 name: "kb-query"
-description: "两步极速检索项目代码知识库（.docs/llm-knowledge/），并与 graphify 双源交叉验证。覆盖三类高频场景：业务需求对齐（术语/业务流/不变量/原型）、代码修改定位（需求→代码地图/历史踩坑/调用链）、工程规则与选型核对（rules.md）。自动触发：需求分析、任务拆解、改代码、修 Bug、代码审查、接口查找、技术方案设计。"
+description: "两步极速检索端层代码知识库（.docs/llm-knowledge/frontend/ 或 backend/），并与 graphify 双源交叉验证。覆盖三类高频场景：业务需求对齐（术语/业务流/不变量/原型）、代码修改定位（需求→代码地图/历史踩坑/调用链）、工程规则与选型核对（rules.md）。自动触发：需求分析、任务拆解、改代码、修 Bug、代码审查、接口查找、技术方案设计。"
 ---
 
 # kb-query — 两步极速知识库检索
 
-将原本多层跳转收敛为 **2 步精准命中**，兼顾**业务需求对齐**与**改码定位效率**。
+围绕 `.docs/llm-knowledge/<layer>/`（按前后端区分 `frontend/`、`backend/`）将多层跳转收敛为 **2 步精准命中**，兼顾**业务需求对齐**与**改码定位效率**。
 
 ## 核心检索流程（2 步完成）
 
-### Step 1: 读索引定位（1 次读盘）
+### Step 1: 定位端层并读索引（1 次读盘）
 
-读取 `.docs/llm-knowledge/kb.json`：
+根据当前任务归属选择端层目录 `<layer>`（前端任务读 `frontend`，后端任务读 `backend`；前后端同仓跨端联调并行读两份），读取 `.docs/llm-knowledge/<layer>/kb.json`：
 - 用问题中的业务词或英文模块名匹配 `domains[].keywords` / `summary` / `paths`，收敛到 **1~2 个目标域**。
 - 同步识别目标域的 `doc`、`entryFiles` 及关联 `designDocs`。
 
-> **遗留库降级**：若 `kb.json` 不存在，检查 `.docs/llm-knowledge/[frontend/]meta.yaml` + `overview.md`，沿用旧路径读取域文档并在输出末尾提示可用 `kb-init` 升级。
+> 若目标端层尚未建立 `.docs/llm-knowledge/<layer>/kb.json`，直接走 `graphify` + 源码检索兜底，并在汇报末尾提示可运行 `kb-init` 初始化。
 
-### Step 2: 按任务模式精准加载（只读所需）
+### Step 2: 按任务模式精准加载（只读所需，均位于 `.docs/llm-knowledge/<layer>/` 下）
 
 | 任务模式 | 典型场景 | 加载文件（并行读盘） | 核心产出 |
 |---------|---------|---------------------|---------|
-| **A. 业务需求对齐** | Phase 0 需求分析、PRD 拆解、业务口径确认、验收标准设计 | `glossary.md` + `domains/<id>.md`（重点看 §1 术语、§2 业务流与不变量、§3 需求→代码地图）+ `domains/<id>.custom.md` / `custom/<id>/*.md`（若存在）+ 命中的 `design/` 原型文档 | 业务术语口径、不可破坏的不变量、双端差异、涉及页面/接口范围 |
+| **A. 业务需求对齐** | Phase 0 需求分析、PRD 拆解、业务口径确认、验收标准设计 | `glossary.md` + `domains/<id>.md`（重点看 §1 术语、§2 业务流与不变量、§3 需求→代码地图）+ `domains/<id>.custom.md` / `custom/<id>/*.md`（若存在）+ 命中的 `design/` 原型文档 | 业务术语口径、不可破坏的不变量、端侧/契约差异、涉及页面/接口范围 |
 | **B. 代码修改定位** | Phase 1 任务规划、Phase 2 编码/修 Bug、Phase 3 代码审查 | `domains/<id>.md`（重点看 §3 代码地图、§4 历史踩坑与决策）+ `domains/<id>.custom.md` / `custom/<id>/*.md`（若存在）+ `rules.md` | 精确待改文件、历史同类 Bug 与防踩坑要点、Must/Never 约束 |
 | **C. 规则与选型核对** | 「用什么库」「怎么发请求」「命名/边界规范是什么」 | `rules.md`（必要时辅以 `changelog.md` 最近变更） | 明确选型结论、强约束与反模式 |
 
@@ -46,7 +46,7 @@ description: "两步极速检索项目代码知识库（.docs/llm-knowledge/）�
 ## 输出规范
 
 检索结果保持精炼，直接给出：
-1. **命中域与模式**（如 `命中域: order | 模式: B-代码修改定位`）
-2. **业务对齐要点**（相关术语、核心不变量、双端差异）
-3. **精准代码入口与影响面**（来自 `domains/<id>.md` ∥ `graphify` 交叉结论）
-4. **必避坑与约束**（来自 `domains/<id>.md §4` 与 `rules.md`）
+1. **命中端层、域与模式**（如 `端层: frontend | 命中域: order | 模式: B-代码修改定位`）
+2. **业务对齐要点**（相关术语、核心不变量、双端/接口差异）
+3. **精准代码入口与影响面**（来自 `<layer>/domains/<id>.md` ∥ `graphify` 交叉结论）
+4. **必避坑与约束**（来自 `<layer>/domains/<id>.md §4` 与 `<layer>/rules.md`）

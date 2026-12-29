@@ -10,5 +10,5 @@
 | `contracts.js` | 产出物存在性 + 原生 JS 底线契约校验 |
 | `scope.js` | Phase 2→3 声明范围提取与匹配 |
 | `debug-log.js` | 全流程载荷层调试日志（`debug.jsonl`） |
-| `kb-profile.js` | 知识库规则与技术栈摘要读取（优先直读 `.docs/llm-knowledge/rules.md`，兼容旧版 `common/stack.md`，供 Phase 2/3 与 `fix-loop` 注入） |
+| `kb-profile.js` | 按端层目录（`.docs/llm-knowledge/<layer>/kb.json` + `rules.md`）读取知识库规则与技术栈摘要，支持多仓与前后端同仓，供 Phase 0/1 路径提示与 Phase 2/3、`fix-loop` 800 字符硬预算注入 |
 | `stdin.js` / `hook-runner.js` | Hook stdin 读取与决策 JSON 输出契约 |
