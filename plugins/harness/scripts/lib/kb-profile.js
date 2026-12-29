@@ -24,6 +24,26 @@ const PROFILE_BUDGET = 800
 const TRUNCATION_MARK = '…（已截断）'
 const CONVENTIONS_DIVIDER = '编码规范（common/conventions）：'
 
+/**
+ * 在预算上限内优先按整行边界截断，避免把词条从单词中间劈开；
+ * 若单行本身超限（无换行或首行已超预算），再退化为按字符截断。
+ * 返回字符串长度严格 ≤ maxLen。
+ */
+function truncateWithinBudget (text, maxLen, mark = TRUNCATION_MARK) {
+  if (typeof text !== 'string' || text.length <= maxLen) return text
+  if (maxLen <= mark.length) return mark.slice(0, Math.max(0, maxLen))
+
+  const lineBudget = maxLen - mark.length - 1 // 预留 '\n' + mark
+  if (lineBudget > 0 && text.includes('\n')) {
+    const cutIdx = text.lastIndexOf('\n', lineBudget)
+    if (cutIdx > 0) {
+      return `${text.slice(0, cutIdx)}\n${mark}`
+    }
+  }
+
+  return text.slice(0, maxLen - mark.length) + mark
+}
+
 const profileCache = new Map()
 
 function toPosix (p) {
@@ -302,7 +322,7 @@ function buildProjectProfileSection (storyId, phase) {
       lines.push(heading, body, '', hint, '')
       used += body.length
     } else if (used === 0) {
-      lines.push(heading, body.slice(0, Math.max(0, remaining - TRUNCATION_MARK.length)) + TRUNCATION_MARK, '', hint, '')
+      lines.push(heading, truncateWithinBudget(body, remaining, TRUNCATION_MARK), '', hint, '')
       used = PROFILE_BUDGET
     } else {
       lines.push(heading, `${p.name}: 摘要超出预算，见 ${p.primaryPath}`, '', hint, '')

@@ -19,9 +19,9 @@ description: "任务完成后增量同步代码知识库并生成结构化代码
 ### Step 1: 采集变更清单与受影响域
 
 ```bash
-node "<skill_dir>/kb-update.cjs"                     # 自动探测 .docs/llm-knowledge/kb.json（兼容旧版 meta.yaml）
-node "<skill_dir>/kb-update.cjs" <commitHash>        # 指定基线 commit（覆盖 kb.json 的 git.hash）
-node "<skill_dir>/kb-update.cjs" --kb-root=<path>    # 显式指定知识库根
+node "${CLAUDE_PLUGIN_ROOT}/skills/kb-update/kb-update.cjs"                     # 自动探测 .docs/llm-knowledge/kb.json（兼容旧版 meta.yaml）
+node "${CLAUDE_PLUGIN_ROOT}/skills/kb-update/kb-update.cjs" <commitHash>        # 指定基线 commit（覆盖 kb.json 的 git.hash）
+node "${CLAUDE_PLUGIN_ROOT}/skills/kb-update/kb-update.cjs" --kb-root=<path>    # 显式指定知识库根
 ```
 
 > 多仓 Story：在 `repos.json` 的每个涉及变更的仓库根目录分别执行一次，逐仓同步。
@@ -70,10 +70,9 @@ node "<skill_dir>/kb-update.cjs" --kb-root=<path>    # 显式指定知识库根
 
 ### Step 5: 归档原型设计文档（有有效 `designDocs` 时）
 
-对 `designDocs` 中 `targetDomain` 非空的条目：
-1. 创建 `targetDir`（如 `.docs/llm-knowledge/design/<domain>/`），复制 `sourcePath` 到 `targetPath`。
-2. 在 `kb.json` 的 `designDocs[]` 追加去重登记（`{ storyId, domain, title, prototypeUrl, path, archivedAt }`），并在 `domains/<domain>.md §5` 追加链接。
-3. `targetDomain` 为 `null` 时跳过并保留 warning 提醒用户。
+对 `designDocs` 中待归档的条目：
+1. 若 `targetDomain` 非空，创建 `targetDir`（如 `.docs/llm-knowledge/design/<domain>/`），复制 `sourcePath` 到 `targetPath`；在 `kb.json` 的 `designDocs[]` 追加去重登记（`{ storyId, domain, title, prototypeUrl, path, archivedAt }`），并在 `domains/<domain>.md §5` 追加链接。
+2. 若 `targetDomain` 为 `null`（`e2e-state.json` 默认不含 `domain` 字段）：优先结合本次 `affectedDomains` 与 `kb.json` 判定唯一归属域后按步骤 1 归档；无法唯一判定时跳过并保留 warning 提醒用户。
 
 ---
 

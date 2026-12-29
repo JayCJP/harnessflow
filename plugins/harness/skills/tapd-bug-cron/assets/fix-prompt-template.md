@@ -22,11 +22,11 @@
 
 ════════ 第 0 步：锁检查（只读，不做任何写入）════════
 
-读 {{PLANS_DIR}}/.active-story（JSON：{ storyId, activatedAt }），或执行 harness.js status。
+读 {{PLANS_DIR}}/.active-story（JSON：{ storyId, activatedAt }），或执行 `node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" status`。
 
 | 情况 | 动作 |
 |------|------|
-| 文件不存在 | 正常，进入第 1 步 |
+| 文件不存在 | 正常，进入第 1 步（若 {{STORY_ID}} 此前经 `/end` 暂停，第 3 步走 `/start` 入口 B 会自动 `resume`） |
 | 存在且 storyId === {{STORY_ID}} | 输出「上一轮仍在执行（Phase N），本轮跳过」，**立即结束**：不查 TAPD、不读 bug-list、不改任何文件 |
 | 存在且 storyId !== {{STORY_ID}} | 输出「其他 Story（<storyId>）占用中，本轮跳过」，**立即结束** |
 
@@ -43,7 +43,7 @@
 get_related_bugs(workspace_id={{WORKSPACE_ID}}, options={"story_id": "{{TAPD_STORY_ID}}"})
 - workspace_id 必须是整数；story_id 蛇形且键名带双引号
 - 返回 data:[{bug_id,...}]，无 count → N = data.length；limit/page 被忽略，一次返回全量
-- N = 0 → 本轮 0 条，跳第 6 步出报告（不建流、不改任何文件）
+- N = 0 → 本轮 0 条，跳第 5 步出报告（不建流、不改任何文件）
 
 【1-2】一次批量过滤（不要逐条循环）
 get_bug(workspace_id={{WORKSPACE_ID}}, options={
@@ -60,22 +60,22 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 - fields 必须显式声明，否则 title/description 不返回
 
 【1-3】判定
-- data 非空 → 命中集合，进第 3 步
-- data 空且 count=0 → 0 条，跳第 6 步
+- data 非空 → 命中集合，进第 2 步
+- data 空且 count=0 → 0 条，跳第 5 步
 - count>0 但 data 空 → limit 不够，加大重查，不许当成 0 条
 
-════════ 第 3 步：与 bug-list.json 对账（只读，不写）════════
+════════ 第 2 步：与 bug-list.json 对账（只读，不写）════════
 
 读 {{PLANS_DIR}}/{{STORY_ID}}/bug-list.json。
-- 文件不存在 → 全部命中都是「新缺陷」（首轮），直接进第 4 步
+- 文件不存在 → 全部命中都是「新缺陷」（首轮），直接进第 3 步
 - 文件存在 → 对每条命中按下面四态分流
 
 对每个命中的 bugId，在 bugs[] 里查找，并按顺序判定：
 
-【3-A】bugs[] 中找不到该 bugId
+【2-A】bugs[] 中找不到该 bugId
   → 判定：新缺陷。首次进入流程。
 
-【3-B】找到，且 writeback 存在（我们曾写过评论）
+【2-B】找到，且 writeback 存在（我们曾写过评论）且 TAPD 状态为 reopened
   实时调 get_comments(workspace_id={{WORKSPACE_ID}}, options={bug_id: "<bugId>"})，
   按时间升序取最近 10 条，取出最新一条评论的时间 latestCommentAt。
 
@@ -96,37 +96,40 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
     B. 新问题（现象超出原缺陷范围）→ 建议测试拆分单独立缺陷
     C. 判断不出（只有「还是不行」）→ 转人工确认
 
-【3-C】找到，但没有 writeback（我们只分析过、没写评论）
+【2-C】找到，但没有 writeback（我们只分析过、没写评论）
   → 判定：重新分析。可能是上一轮分析后未走到修复，或分类需要修正。
 
-【3-D】找到，writeback 存在，但 TAPD 状态仍为 new
+【2-D】找到，writeback 存在，但 TAPD 状态仍为 new
   → 这是正常现象（改完等人工提测，状态由人流转）。
   → **跳过，不要重复修复**。报告里记「已修复待流转」。
 
-════════ 第 4 步：交给 harness 修复 ════════
+════════ 第 3 步：交给 harness 修复 ════════
 
-把第 3 步得出的「待处理集合」（新缺陷 + 真打回 + 疑似误操作 + 重新分析项）交给 harness。
+把第 2 步得出的「待处理集合」（新缺陷 + 真打回 + 疑似误操作 + 重新分析项）交给 harness。
 
-【4-1】bug-list.json 不存在（首轮）
+【3-1】待处理集合为空
+  输出「本轮无新增缺陷」并跳第 5 步，不建流、不推进。
+
+【3-2】e2e-state.json 不存在（首轮）
   按 /start skill 入口 A 建流：mode = fixbugs，storyId 用 {{STORY_ID}}，
   sources 填 tapdUrl / workspaceId / storyIdInTapd / owner。
   **不要省略 storyId 让脚本自动生成**。
 
-【4-2】bug-list.json 已存在
-  不手改 bug-list.json（它是 Phase 0→1 门控依据）。
-  把「待处理集合」的 bugId 列表与判定结论写进 {{PLANS_DIR}}/{{STORY_ID}}/story-input.json 的
-  sources.text 字段（追加，不覆盖原值），然后按 /start 入口 B 继续推进 ——
-  Phase 0 需求分析师会重新拉 TAPD 并据此更新清单。
+【3-3】e2e-state.json 已存在
+  先执行 `node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" next {{STORY_ID}}` 查当前状态：
+  - 若返回 `terminal` → 按第 4 步终态处理（不自动重开，不手改文件）。
+  - 若当前在 Phase 0（未推进或已暂停在 Phase 0）：不手改 bug-list.json（它是 Phase 0→1 门控依据），
+    把「待处理集合」的 bugId 列表与判定结论追加写进 {{PLANS_DIR}}/{{STORY_ID}}/story-input.json 的
+    sources.text 字段，再按 /start 入口 B 继续推进，由 Phase 0 需求分析师重新拉 TAPD 更新清单。
+  - 若当前已在 Phase 1~4：直接按 /start 入口 B 推进现有工作流，并在本轮报告中列出新增待处理缺陷，
+    待本轮完结归档后下一轮纳入处理（不强行 rollback）。
 
-【4-3】待处理集合为空
-  输出「本轮无新增缺陷」并跳第 6 步，不建流、不推进。
-
-之后**严格按 /start skill 的三步循环执行**：
-  Step 1 执行 `harness.js next <storyId>` → Step 2 按 status 四态（ready / fix_loop / blocked / terminal）分支
-  → Step 3 子 Agent 汇报后回 Step 1。
+之后**严格按 /start skill 入口 B 的三步循环执行**：
+  Step 1 执行 `harness.js next <storyId>` → Step 2 按 status 四态（ready / fix_loop / blocked[含 paused→resume] / terminal）分支
+  → Step 3 按 Phase 分流推进（Phase 2 完成必须显式执行 `advanceCommand` 推进到 Phase 3；Phase 4 需人工确认后才能提交）。
 修复、门控、写保护、TAPD 回写全部由 harness 负责，本任务不介入。
 
-════════ 第 5 步：终态处理 ════════
+════════ 第 4 步：终态处理 ════════
 
 `harness.js next` 返回 terminal 时，**不要自动重开工作流**，输出待办并结束：
 
@@ -135,7 +138,7 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 
 不做 rollback：定时任务无权决定「何时开启新一轮开发」。
 
-════════ 第 6 步：输出报告 ════════
+════════ 第 5 步：输出报告 ════════
 
 本轮必须输出（并写入 {{PLANS_DIR}}/{{STORY_ID}}/cron-report-<YYYYMMDD-HHmm>.md）：
 
@@ -155,8 +158,8 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 - 🚫 不手改 bug-list.json / e2e-state.json / .active-story
 - 🚫 不删除 .active-story（清理激活状态只能由 /end 执行）
 - 🚫 不自行分析根因、不改代码、不建 Agent Team —— 这些是 harness 的职责
-- 🚫 不执行 git commit / push，改动留在工作区由人处理
-- 🚫 自动 repair 到终态后不自动重开
+- 🚫 不在未经用户确认的情况下自行执行 git commit / push（推进到 Phase 4 提交确认节点时暂停并输出待提交清单，等待人工确认）
+- 🚫 自动修复到终态后不自动重开
 ````
 
 ## 占位说明

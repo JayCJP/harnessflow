@@ -154,7 +154,7 @@ function detectFigmaSource (storyId) {
 function isPrototypeRequired (storyId) {
   const input = readStoryInput(storyId)
   if (!input || input._parseError) {
-    return { required: true, reason: 'story-input.json 不存在或解析失败，保守要求原型文档' }
+    return { required: false, reason: 'story-input.json 不存在或解析失败，未检测到原型链接' }
   }
   if (input.mode === 'fixbugs') {
     return { required: false, reason: 'fixbugs 模式，Bug 修复无原型依赖' }
@@ -162,10 +162,17 @@ function isPrototypeRequired (storyId) {
   const sources = input.sources || {}
   const protoCount = Array.isArray(sources.prototypeUrls) ? sources.prototypeUrls.filter(isNonEmptyString).length : 0
   const figmaCount = Array.isArray(sources.figmaUrls) ? sources.figmaUrls.filter(isNonEmptyString).length : 0
-  if (protoCount + figmaCount > 0) {
-    return { required: true, reason: `提供了 ${protoCount} 个原型链接 + ${figmaCount} 个 Figma 链接` }
+  if (protoCount > 0) {
+    return { required: true, reason: `提供了 ${protoCount} 个原型链接` }
   }
-  return { required: false, reason: '未提供原型或 Figma 链接' }
+  if (figmaCount > 0) {
+    return { required: false, reason: `仅提供了 ${figmaCount} 个 Figma 链接（由 Phase 1 处理），未提供原型链接` }
+  }
+  return { required: false, reason: '未提供原型链接' }
+}
+
+function isPrototypeGateRequired (state) {
+  return state?.gateChecks?.prototypeRequired === true
 }
 
 function findBugAnalysisReports (storyId) {
@@ -191,7 +198,10 @@ function checkPhaseArtifact (storyId, phaseNum, state) {
   const required = phaseDef.artifacts.filter(a => {
     if (!a.fileName) return false
     if (!a.optional) return true
-    return Boolean(state) && a.requiredWhen === 'hasFigmaDesign' && hasFigmaDesign(state)
+    if (!state) return false
+    if (a.requiredWhen === 'hasFigmaDesign') return hasFigmaDesign(state)
+    if (a.requiredWhen === 'prototypeRequired') return isPrototypeGateRequired(state)
+    return false
   })
   const missing = []
   for (const artifact of required) {
@@ -703,6 +713,7 @@ module.exports = {
   getStoryMode,
   detectFigmaSource,
   isPrototypeRequired,
+  isPrototypeGateRequired,
   findBugAnalysisReports,
   hasFigmaDesign,
   checkPhaseArtifact,

@@ -131,6 +131,20 @@ ok('单仓超 800 字符被硬截断且含截断标记',
   longBody.length === 800 && longBody.endsWith('…（已截断）'),
   `len=${longBody.length}`)
 
+const repoMultiLineLong = path.join(sandbox.root, 'repo-multiline-long')
+const multiLineRules = Array.from({ length: 30 }, (_, i) => `- 规则-${String(i + 1).padStart(2, '0')}: 必须使用统一封装模块 package-entry-${i + 1}`).join('\n')
+makeV2Kb(repoMultiLineLong, multiLineRules)
+writeRepos('S-MLLONG', { primary: 'app', repos: { app: repoMultiLineLong } })
+kbProfile.clearProfileCache()
+const mlBody = kbProfile.buildProjectProfileSection('S-MLLONG', 2)[1]
+const mlRows = mlBody.split('\n')
+const lastContentRow = mlRows[mlRows.length - 2] || ''
+ok('多行超 800 字符按整行边界截断（不劈断单词且总长 ≤800）',
+  mlBody.length <= 800 &&
+  mlRows[mlRows.length - 1] === '…（已截断）' &&
+  /package-entry-\d+$/.test(lastContentRow),
+  `len=${mlBody.length}, lastRow=${lastContentRow}`)
+
 const repoA = path.join(sandbox.root, 'repo-a')
 const repoB = path.join(sandbox.root, 'repo-b')
 makeV2Kb(repoA, 'A'.repeat(500))

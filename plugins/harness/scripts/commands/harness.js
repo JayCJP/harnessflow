@@ -6,6 +6,7 @@
  *
  * 子命令:
  *   start [storyId] [title] [--mode=run|fixbugs] [--input <file>] [--bypass] [--figma]
+ *   resume <storyId>
  *   refresh-input <storyId> [--figma]
  *   status
  *   end
@@ -134,6 +135,26 @@ function pushHistory (state, entry) {
   state.history.push({ at: new Date().toISOString(), ...entry })
 }
 
+function probeGitBaseline (repoRoot) {
+  if (!repoRoot || !fs.existsSync(repoRoot)) return null
+  const run = cmd => {
+    try {
+      return execSync(cmd, {
+        cwd: repoRoot,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: 3000
+      }).trim()
+    } catch (e) {
+      return null
+    }
+  }
+  const branch = run('git branch --show-current')
+  const commit = run('git rev-parse --short HEAD')
+  if (branch === null && commit === null) return null
+  return { branch: branch || null, commit: commit || null }
+}
+
 /**
  * 将 open-questions.json 中已确认的用户裁决投影到 requirement-analysis.md 末尾
  * 供 Phase 2/3 对照（防止分析员漏改 AC 时下游看不到真实裁决）
@@ -240,6 +261,8 @@ function startWorkflow (opts = {}) {
     : isPrototypeRequired(storyId)
   const figma = resolveFigmaDesign(storyId, hasFigma, mode, bypass)
   const reposConfig = ensureReposJson(storyId)
+  const primaryRoot = reposConfig && reposConfig.primary && reposConfig.repos ? reposConfig.repos[reposConfig.primary] : null
+  const gitBaseline = probeGitBaseline(primaryRoot)
 
   // 6. 构建并写入 e2e-state.json
   const now = new Date().toISOString()
@@ -263,6 +286,7 @@ function startWorkflow (opts = {}) {
     updatedAt: now,
     hasFigmaDesign: figma.enabled,
     hasFigmaDesignReason: figma.reason,
+    ...(gitBaseline ? { gitBaseline } : {}),
     maxReviewFixRounds: DEFAULT_MAX_REVIEW_FIX_ROUNDS,
     gateChecks: {
       prototypeRequired: protoRequired.required,
@@ -339,18 +363,75 @@ function endWorkflow () {
     return { ok: true, ended: false, message: 'ℹ️ Harness 模式未激活，无需关闭' }
   }
   const state = readStateFile(active.storyId)
-  if (state && !state._parseError && state.status === 'running') {
-    state.status = 'paused'
-    state.updatedAt = new Date().toISOString()
-    pushHistory(state, { event: 'ended', phase: state.phase })
-    writeStateFile(active.storyId, state)
+  let phase = null
+  if (state && !state._parseError) {
+    phase = Number(state.phase)
+    if (state.status === 'running') {
+      state.status = 'paused'
+      state.updatedAt = new Date().toISOString()
+      pushHistory(state, { event: 'ended', phase: state.phase })
+      writeStateFile(active.storyId, state)
+    }
   }
   clearActiveStory()
   return {
     ok: true,
     ended: true,
     storyId: active.storyId,
+    phase,
+    phaseName: phase != null ? getPhaseName(phase) : null,
+    resumeCommand: `${HARNESS_CMD} resume ${active.storyId}`,
     message: `✅ Harness 模式已关闭（${active.storyId}），src/ 已恢复自由编辑`
+  }
+}
+
+function resumeWorkflow (storyId) {
+  storyId = stripStoryPrefix(storyId)
+  if (!storyId) return { ok: false, error: '用法: harness.js resume <storyId>' }
+
+  const state = readStateFile(storyId)
+  if (!state || state._parseError) {
+    return { ok: false, error: state?._parseError || `e2e-state.json 不存在: ${storyId}` }
+  }
+  if (state.status === 'archived') {
+    return { ok: false, error: `Story 已归档，请先执行 ${HARNESS_CMD} restore ${storyId}` }
+  }
+  if (isWorkflowTerminal(state)) {
+    return { ok: false, error: `Story 已到达终态 (Phase ${state.phase})，无需恢复` }
+  }
+
+  // 单例锁检查（排除自身；过期指针自动清理）
+  const active = readActiveStory()
+  if (active && active.storyId !== storyId) {
+    const activeState = readStateFile(active.storyId)
+    if (activeState && !activeState._parseError && !isWorkflowTerminal(activeState) && activeState.status !== 'archived') {
+      return {
+        ok: false,
+        rejected: 'already_active',
+        message: `⚠️ 另有活跃工作流 (${active.storyId}, Phase ${activeState.phase})，请先执行 ${HARNESS_CMD} end`,
+        current: { storyId: active.storyId, phase: activeState.phase, title: activeState.title }
+      }
+    }
+    clearActiveStory()
+  }
+
+  if (state.status !== 'running') {
+    state.status = 'running'
+    state.updatedAt = new Date().toISOString()
+    pushHistory(state, { event: 'resumed', phase: state.phase })
+    writeStateFile(storyId, state)
+  }
+  writeActiveStory(storyId)
+
+  return {
+    ok: true,
+    resumed: true,
+    storyId,
+    title: state.title || '',
+    phase: Number(state.phase),
+    phaseName: getPhaseName(Number(state.phase)),
+    status: 'running',
+    nextCommand: `${HARNESS_CMD} next ${storyId}`
   }
 }
 
@@ -462,6 +543,16 @@ function nextStep (storyId) {
     return base
   }
 
+  if (state.status === 'paused') {
+    base.status = 'blocked'
+    base.recovery = {
+      type: 'paused',
+      command: `${HARNESS_CMD} resume ${storyId}`,
+      description: '工作流已暂停（.active-story 未激活，guard 写保护未生效），先执行 recovery.command 恢复运行后再重新执行 next'
+    }
+    return base
+  }
+
   // Phase 2 无契约文件（产出为 git diff），next 必须始终派发开发工程师并给出 advanceCommand，
   // 不能因尚未改代码（0 变更文件 ESLint 通过）而直接跳过开发返回 readyToAdvance。
   if (phase === 2) {
@@ -549,10 +640,10 @@ function nextStep (storyId) {
       return base
     }
 
-    // 当前 Phase 尚未完成 → 派发当前 Phase 的 Agent
+    // 当前 Phase 尚未完成 → 派发当前 Phase 的 Agent（把门控报错注入返工上下文）
     const agentInfo = getPhaseAgent(phase)
     if (agentInfo) {
-      const pb = promptBuilder.buildAgentPrompt({ storyId, targetPhase: phase })
+      const pb = promptBuilder.buildAgentPrompt({ storyId, targetPhase: phase, pendingBlockers: gate.blockers })
       base.status = 'ready'
       base.nextAgent = pb.agent
       base.agentLabel = pb.agentLabel
@@ -694,10 +785,12 @@ function advancePhase (storyId, targetPhase, opts = {}) {
 
   writeStateFile(storyId, state)
 
-  // 主流程完成 → 自动清除 .active-story，立即解锁 src/
+  // 主流程完成 → 自动清除 .active-story；未完成且无锁时兜底补写 .active-story
+  const active = readActiveStory()
   if (completedNow) {
-    const active = readActiveStory()
     if (active && active.storyId === storyId) clearActiveStory()
+  } else if (!active) {
+    writeActiveStory(storyId)
   }
 
   return {
@@ -1039,7 +1132,7 @@ function runCli (argv) {
 
   if (!cmd || cmd === '--help' || cmd === '-h') {
     console.log(JSON.stringify({
-      usage: 'node harness.js <start|refresh-input|status|end|next|advance|rollback|fix-loop|confirm|amend-scope|archive|restore|list|archive-status> [args]'
+      usage: 'node harness.js <start|resume|refresh-input|status|end|next|advance|rollback|fix-loop|confirm|amend-scope|archive|restore|list|archive-status> [args]'
     }, null, 2))
     process.exit(0)
   }
@@ -1060,6 +1153,11 @@ function runCli (argv) {
       hasFigma
     })
     return emit(r.storyId || positional[0], r, r.ok ? 0 : 1)
+  }
+
+  if (cmd === 'resume') {
+    const r = resumeWorkflow(rest[0])
+    return emit(r.storyId || stripStoryPrefix(rest[0]), r, r.ok ? 0 : 1)
   }
 
   if (cmd === 'refresh-input') {
@@ -1176,6 +1274,7 @@ if (require.main === module) {
 
 module.exports = {
   startWorkflow,
+  resumeWorkflow,
   refreshStoryInput,
   endWorkflow,
   getStatus,

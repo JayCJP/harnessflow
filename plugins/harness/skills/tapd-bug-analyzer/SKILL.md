@@ -122,7 +122,7 @@ cat ${STORY_DIR}/story-info.json
 
 3. 一次批量 get_bug(id=<N 个 bug_id 逗号拼接>, current_owner=<处理人>, status=new|reopened, limit>=N, fields=...)
    → 在【已关联集合内】按 current_owner + 状态二次过滤
-   → 逐个 get_comments（reopened 无条件读，见 Step 3）
+   → 逐个 get_comments（所有命中缺陷均无条件读，见 Step 3）
 
 4. 对保留的 bugs 执行 Step 3→4→5
 ```
@@ -154,7 +154,7 @@ get_bug → id=提取的 bug_id
 | MCP 工具 | 必做 | 落进 bug-list.json 的字段 |
 |----------|:---:|--------------------------|
 | `get_bug` | ✅ | `status` / `title` / `description` |
-| `get_comments` | ✅ **无条件** | `commentCount` / `lastCommentAt` / `commentDigest` |
+| `get_comments` | ✅ **无条件** | `commentCount` / `commentDigest`（不存 `lastCommentAt`，由定时巡检实时读取比对） |
 | `get_entity_attachments` | 有则读 | 截图/日志要点写进报告正文 |
 | `get_image` | 有则读 | 同上 |
 | `get_entity_custom_fields` | 有则读 | 终端类型 / 严重级别 |
@@ -202,7 +202,7 @@ kb-query ∥ graphify  →  交叉验证  →  search_content 兜底
 
    > 知识库域文档的「历史踩坑与架构决策」（旧库 `pitfalls.md`）常直接命中同类历史 bug，graphify 的调用链常暴露「需求没提但被波及」的隐式路径 —— 两者互补，缺一路就容易定位到表象而非根因。
 
-3. **源码搜索兜底**：`search_content` + `search_file`，仅当上述两路都没定位到文件时使用
+3. **源码搜索兜底**：源码文本/文件搜索（`Grep` / `Glob` / `search_content` / `search_file`），仅当上述两路都没定位到文件时使用
 
 定位到**具体文件 + 函数 + 行号**。
 
@@ -273,10 +273,8 @@ ${CODEBUDDY_PROJECT_DIR}/.codebuddy/plans/<storyId>/bug-list.json               
       "title": "会话窗口缺少工单草稿标识",
       "status": "new",
       "category": "frontend",
-      "fingerprint": "a1b2c3d4",
       "commentCount": 3,
       "commentDigest": "测试补充：仅在 PC 端复现，H5 正常",
-      "lastCommentAt": "2026-11-12T15:30:00+08:00",
       "linked": true
     },
     {
@@ -366,10 +364,10 @@ ${CODEBUDDY_PROJECT_DIR}/.codebuddy/plans/<storyId>/bug-list.json               
 
 ```bash
 # 1. 首次校验状态映射（本轮只需一次）
-node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --check-status-map '<get_workflows_status_map 的返回 JSON>'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js" <storyId> --check-status-map '<get_workflows_status_map 的返回 JSON>'
 
 # 2. 生成评论正文 —— to_backend 要写清后端服务/接口/字段/预期行为（协议契约）
-node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --compose to_backend \
+node "${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js" <storyId> --compose to_backend \
   --symptom '工单列表不显示草稿状态' \
   --frontend-checked '前端已正确透传 orderId 并按返回字段渲染' \
   --backend-service '工单服务' \
@@ -382,7 +380,7 @@ node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --compos
 # 3. 把上一步输出 JSON 的 text 原样作为 create_comments 的 description 发出
 
 # 4. 登记回写凭证（跨轮去重依据）
-node ${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js <storyId> --record <bugId> --kind to_backend
+node "${CLAUDE_PLUGIN_ROOT}/scripts/services/tapd-writeback.js" <storyId> --record <bugId> --kind to_backend
 ```
 
 评论硬约束（脚本注释里也有）：

@@ -139,6 +139,15 @@ function checkPrdCoverage (storyId, result) {
   const acIds = new Set((ac.criteria || []).map(c => c.id).filter(Boolean))
   for (const fp of fps) {
     const tag = fp.id || '(缺少 id)'
+    if (!fp.coverage && (fp.status === 'deferred' || fp.status === 'covered')) {
+      result.blockers.push(blocker(
+        'prd_coverage_missing',
+        `功能点 ${tag} 使用了 status="${fp.status}" 而非门控字段 coverage="${fp.status}"`,
+        '将 status 改为 coverage（合法值: "covered" 附 acIds，或 "deferred" 附 deferredReason）'
+      ))
+      result.passed = false
+      continue
+    }
     if (fp.coverage === 'deferred') {
       if (!fp.deferredReason || !String(fp.deferredReason).trim()) {
         result.blockers.push(blocker('prd_coverage_missing', `功能点 ${tag} 标记为 deferred 但未写 deferredReason`, '写明本次不做的原因'))
@@ -148,7 +157,7 @@ function checkPrdCoverage (storyId, result) {
     }
     const refs = Array.isArray(fp.acIds) ? fp.acIds : []
     if (refs.length === 0) {
-      result.blockers.push(blocker('prd_coverage_missing', `功能点 ${tag} 未关联任何 AC`, '补充 acIds 或改为 deferred 并写 deferredReason'))
+      result.blockers.push(blocker('prd_coverage_missing', `功能点 ${tag} 未关联任何 AC`, '补充 acIds，或设置 coverage="deferred" 并写 deferredReason'))
       result.passed = false
       continue
     }

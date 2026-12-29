@@ -16,6 +16,7 @@
 
 const fs = require('fs')
 const path = require('path')
+const { execSync } = require('child_process')
 const { PLANS_DIR, getStoryDir, toPosix } = require('../lib/paths')
 const { ARTIFACT } = require('../lib/artifacts')
 const { PHASE_ARTIFACTS, getPhaseName, getPhaseAgent } = require('../lib/phases')
@@ -25,6 +26,9 @@ const {
   readStoryInput,
   getStoryMode,
   detectFigmaSource,
+  hasFigmaDesign,
+  isPrototypeGateRequired,
+  checkOpenQuestions,
   getTasksRequiringFigma,
   readJsonArtifact
 } = require('../lib/contracts')
@@ -42,12 +46,12 @@ function getContractFiles (storyId, targetPhase, state) {
   if (targetPhase === 1) {
     candidates.push(ARTIFACT.PROTOTYPE_ANALYSIS, ARTIFACT.REQUIREMENT_ANALYSIS, ARTIFACT.ACCEPTANCE_CRITERIA, ARTIFACT.OPEN_QUESTIONS, ARTIFACT.BUG_LIST)
   } else if (targetPhase === 2) {
-    candidates.push(ARTIFACT.TASK_DAG_JSON, ARTIFACT.TASK_DAG_DOC, ARTIFACT.ACCEPTANCE_CRITERIA, ARTIFACT.FIX_REQUEST)
+    candidates.push(ARTIFACT.TASK_DAG_JSON, ARTIFACT.TASK_DAG_DOC, ARTIFACT.ACCEPTANCE_CRITERIA, ARTIFACT.REQUIREMENT_ANALYSIS, ARTIFACT.FIX_REQUEST)
   } else if (targetPhase === 3) {
     if (!isBypass) candidates.push(ARTIFACT.TASK_DAG_JSON, ARTIFACT.ACCEPTANCE_CRITERIA, ARTIFACT.REQUIREMENT_ANALYSIS)
     candidates.push(ARTIFACT.FIX_REQUEST, ARTIFACT.FIX_VERIFICATION)
   } else if (targetPhase === 4) {
-    candidates.push(ARTIFACT.CODE_REVIEW, ARTIFACT.TASK_DAG_JSON, ARTIFACT.SCOPE_AMENDMENTS)
+    candidates.push(ARTIFACT.CODE_REVIEW, ARTIFACT.TASK_DAG_JSON, ARTIFACT.SCOPE_AMENDMENTS, ARTIFACT.REQUIREMENT_ANALYSIS)
   }
 
   return candidates
@@ -302,6 +306,113 @@ function buildFixLoopSpawnPrompt (opts) {
   ].join('\n')
 }
 
+function buildConfirmedDecisionsSection (storyId, targetPhase) {
+  if (targetPhase !== 2) return []
+  const oq = checkOpenQuestions(storyId)
+  if (!oq.exists) return []
+  const confirmed = [...oq.confirmed, ...oq.confirmedInformal]
+  if (confirmed.length === 0) return []
+
+  const truncate = s => {
+    const clean = String(s || '').replace(/\s+/g, ' ').trim()
+    return clean.length > 160 ? `${clean.slice(0, 160)}…` : clean
+  }
+
+  return [
+    '## ⚖️ 用户已确认裁决（开发以用户裁决为准，冲突时优先于 AC）',
+    '',
+    ...confirmed.map(q => `- **${q.id}** ${truncate(q.question)} → **裁决**：${truncate(q.confirmation && q.confirmation.answer)}`),
+    '- 完整裁决原文见 `requirement-analysis.md` 末尾与 `open-questions.json`。',
+    ''
+  ]
+}
+
+function runGitReadOnly (repoRoot, cmd) {
+  try {
+    return execSync(cmd, {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 3000
+    }).trim()
+  } catch (e) {
+    return null
+  }
+}
+
+function buildPhase4GitPrecheckSection (storyId, targetPhase, state) {
+  if (targetPhase !== 4) return []
+  let repoRoot = null
+  try {
+    const repos = loadRepos(storyId)
+    repoRoot = repos && repos.primary && repos.repos ? repos.repos[repos.primary] : null
+  } catch (e) { /* 忽略 */ }
+  if (!repoRoot || !fs.existsSync(repoRoot)) return []
+
+  const currentBranch = runGitReadOnly(repoRoot, 'git branch --show-current')
+  const headCommit = runGitReadOnly(repoRoot, 'git rev-parse --short HEAD')
+  if (currentBranch === null && headCommit === null) return []
+
+  const lines = [
+    '## 🔀 Git 分支基线预检（提交前务必向用户核对）',
+    '',
+    `- 当前分支: \`${currentBranch || '(detached HEAD)'}\`${headCommit ? ` (\`${headCommit}\`)` : ''}`
+  ]
+
+  const base = state && state.gitBaseline
+  if (base && (base.branch || base.commit)) {
+    lines.push(`- 建流时基线: \`${base.branch || '(detached)'}\`${base.commit ? ` (\`${base.commit}\`)` : ''}`)
+  }
+
+  const isProtected = Boolean(currentBranch && /^(?:main|master|prod(?:[-_].*)?|release(?:[/-].*)?)$/i.test(currentBranch))
+  if (isProtected) {
+    lines.push(`- ⚠️ **当前处于受保护/生产分支 \`${currentBranch}\`**：禁止直接提交，须先切新开发分支并向用户确认目标分支。`)
+  }
+
+  const devRef = runGitReadOnly(repoRoot, 'git rev-parse --verify origin/dev')
+    ? 'origin/dev'
+    : (runGitReadOnly(repoRoot, 'git rev-parse --verify dev') ? 'dev' : null)
+  if (devRef && currentBranch !== 'dev') {
+    const counts = runGitReadOnly(repoRoot, `git rev-list --left-right --count ${devRef}...HEAD`)
+    if (counts) {
+      const [behindStr, aheadStr] = counts.split(/\s+/)
+      const behind = Number(behindStr)
+      const ahead = Number(aheadStr)
+      if (Number.isFinite(behind) && Number.isFinite(ahead) && (ahead > 0 || behind > 0)) {
+        const divergeNote = (ahead > 0 && behind > 0)
+          ? '（存在历史分叉，直接提 MR 到 `dev` 会携带额外历史 commit，**必须先向用户确认 MR 目标分支或是否基于 `origin/dev` 重放**）'
+          : ''
+        lines.push(`- 与 \`${devRef}\` 差异: 领先 ${ahead} commits / 落后 ${behind} commits${divergeNote}`)
+      }
+    }
+  }
+
+  const wtRaw = runGitReadOnly(repoRoot, 'git worktree list --porcelain')
+  if (wtRaw) {
+    const normRoot = path.resolve(repoRoot).toLowerCase()
+    const otherBranches = []
+    let curWt = null
+    for (const rawLine of wtRaw.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (line.startsWith('worktree ')) {
+        curWt = line.slice('worktree '.length).trim()
+      } else if (line.startsWith('branch refs/heads/') && curWt) {
+        if (path.resolve(curWt).toLowerCase() !== normRoot) {
+          otherBranches.push(line.slice('branch refs/heads/'.length))
+        }
+      } else if (!line) {
+        curWt = null
+      }
+    }
+    if (otherBranches.length > 0) {
+      lines.push(`- 其他 worktree 已占用分支（建新分支时避免重名）: ${otherBranches.map(b => `\`${b}\``).join('、')}`)
+    }
+  }
+
+  lines.push('')
+  return lines
+}
+
 function buildScopeAmendmentSection (storyId, phase, state) {
   if (phase !== 3 || (state && state.bypass === true)) return []
   const amPath = path.join(getStoryDir(storyId), ARTIFACT.SCOPE_AMENDMENTS)
@@ -346,7 +457,15 @@ function buildAgentPrompt (opts) {
   const repoSearchEntries = buildRepoSearchEntries(storyId, targetPhase)
 
   const phaseArtifacts = PHASE_ARTIFACTS[targetPhase]
-  const requiredArtifacts = phaseArtifacts ? phaseArtifacts.artifacts.filter(a => !a.optional) : []
+  const requiredArtifacts = phaseArtifacts
+    ? phaseArtifacts.artifacts.filter(a => {
+      if (!a.optional) return true
+      if (!state) return false
+      if (a.requiredWhen === 'hasFigmaDesign') return hasFigmaDesign(state)
+      if (a.requiredWhen === 'prototypeRequired') return isPrototypeGateRequired(state)
+      return false
+    })
+    : []
   const expectedOutputs = requiredArtifacts.filter(a => a.fileName).map(a => a.fileName)
   const expectedDescriptions = requiredArtifacts.map(a => a.fileName ? `${a.fileName} — ${a.description}` : a.description)
 
@@ -360,8 +479,23 @@ function buildAgentPrompt (opts) {
 
   const producedBefore = expectedOutputs.filter(f => !f.includes('*') && fs.existsSync(path.join(PLANS_DIR, storyId, f)))
   const isRework = !incremental && producedBefore.length > 0
+  const pendingBlockers = Array.isArray(opts.pendingBlockers) ? opts.pendingBlockers : []
+  const reworkBlockerLines = (isRework && pendingBlockers.length > 0)
+    ? [
+        '### 本轮门控报错（逐条修复）',
+        ...pendingBlockers.map(b => {
+          const line = `- **[${b.type || 'blocker'}]** ${b.message || ''}`
+          return b.resolution ? `${line}\n  - 修复指引: ${b.resolution}` : line
+        })
+      ]
+    : []
   const reworkSection = isRework
-    ? `## ⚠️ 本轮为返工（增量模式）\n本 Phase 已产出: ${producedBefore.join('、')} —— 请只补齐缺口与修正报错项，不要从零重写。\n`
+    ? [
+        '## ⚠️ 本轮为返工（增量模式）',
+        `本 Phase 已产出: ${producedBefore.join('、')} —— 请只补齐缺口与修正报错项，不要从零重写。`,
+        ...reworkBlockerLines,
+        ''
+      ].join('\n')
     : ''
 
   // 前序门控告警传递（读取 state.lastWarnings）
@@ -375,6 +509,9 @@ function buildAgentPrompt (opts) {
     ? ['## 项目技术栈与编码规范（知识库摘要）', '', ...profileLines, ''].join('\n')
     : ''
 
+  const confirmedDecisionsSection = buildConfirmedDecisionsSection(storyId, targetPhase)
+  const phase4GitPrecheckSection = buildPhase4GitPrecheckSection(storyId, targetPhase, state)
+
   const promptLines = [
     `## Story: ${storyId} | Phase: ${targetPhase} (${getPhaseName(targetPhase)})`,
     '',
@@ -387,6 +524,8 @@ function buildAgentPrompt (opts) {
     taskPlannerFigmaInstruction.join('\n'),
     figmaAlignInstruction.join('\n'),
     figmaDesignSpec.join('\n'),
+    confirmedDecisionsSection.join('\n'),
+    phase4GitPrecheckSection.join('\n'),
     buildScopeAmendmentSection(storyId, targetPhase, state).join('\n'),
     (isBypass && targetPhase === 3) ? '## bypass 热修复说明\n本 Story 跳过 Phase 0-1，无 acceptance-criteria.json 与 task-dag.json，请直接围绕 git diff 做代码质量与风险审查。\n' : '',
     fixLoopContext ? `## 修复回路上下文 (第 ${fixLoopContext.round}/${fixLoopContext.maxRounds} 轮)\n${fixLoopContext.instruction}\n受影响文件: ${fixLoopContext.affectedFiles.join(', ') || '(见 fix-request.json)'}\n` : '',
@@ -397,13 +536,13 @@ function buildAgentPrompt (opts) {
       ? `## 产出要求\n${expectedDescriptions.map(d => `- ${d}`).join('\n')}\n产出目录: \`${toPosix(getStoryDir(storyId))}\`\n`
       : '',
     (targetPhase === 0)
-      ? '## ⚠️ open-questions.json 约束\n每条待确认项必须写 `resolution` 建议稿，**禁止自行填写 `confirmation` 字段**（guard.js 会拦截，须由用户确认后经 `harness.js confirm` 落账）。\n'
+      ? '## ⚠️ Phase 0 契约字段提醒\n- `acceptance-criteria.json`: 顶层 `criteria[]` 每项必填 `id` + `description`；`run` 模式必须另有非空 `featurePoints[]`，每项使用字段 `coverage`（`"covered"` 附有效 `acIds`，或 `"deferred"` 附 `deferredReason`，**勿写 `status`**）。\n- `open-questions.json`: 每条待确认项必须写 `resolution` 建议稿，**禁止自行填写 `confirmation` 字段**（guard.js 会拦截，须由用户确认后经 `harness.js confirm` 落账）。\n'
       : '',
     (storyMode === 'fixbugs' && targetPhase === 3)
       ? `## Bug 回写说明（fixbugs）\n验收通过后读取 \`${toPosix(path.join(getStoryDir(storyId), ARTIFACT.BUG_LIST))}\`，仅对 \`category=frontend\` 条目通过 \`tapd-writeback.js\` 生成评论并 \`--record\` 落账。\n`
       : '',
     (targetPhase === 4)
-      ? '## 交付收尾顺序\n1. 先调用 `kb-update` 增量更新知识库（若本次为提交确认后的二次进入且已完成更新，则跳过不重复跑）；\n2. 经主 Agent 向用户确认待提交文件/分支/MR 信息后执行 `git commit + push` 与创建 MR 到 `dev`；\n3. 落盘 `git-submit.json`（含 `storyId/commitHash/branch/mrUrl/targetBranch`，并记录 `kbUpdated: true|false`）。\n'
+      ? '## 交付收尾顺序\n1. 先调用 `kb-update` 增量更新知识库（并对照 `requirement-analysis.md` 中的「知识库过期」小节修正过时条目；若本次为提交确认后的二次进入且已完成更新，则跳过不重复跑）；\n2. 结合上方 Git 分支基线预检，经主 Agent 向用户确认待提交文件、新开发分支与 MR 目标分支（默认 `dev`，如当前基线非 `dev` 或存在分叉须先由用户拍板）后执行 `git commit + push` 与创建 MR；\n3. 落盘 `git-submit.json`（含 `storyId/commitHash/branch/mrUrl/targetBranch`，并记录 `kbUpdated: true|false`）。\n'
       : '',
     repoSearchEntries.join('\n'),
     profileSection,

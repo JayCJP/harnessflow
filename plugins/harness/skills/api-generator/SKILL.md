@@ -44,8 +44,8 @@ description: 当用户提供 Swagger JSON 文件路径或 URL 或者 api doc 文
 
 ## 执行原则
 
-1. 优先将用户输入的文件或者URL 显式传入 `--file`  index.js
-2. 面向任意项目使用，不假设当前仓库库存放的 JSON 文件路径
+1. 必须将用户输入的文件或 URL 显式传入 `--file` 给 `scripts/index.js`（脚本无默认 JSON 兜底）
+2. 面向任意项目使用，不假设当前仓库存放的 JSON 文件路径
 3. 输出以脚本生成结果为准，不擅自改写其解析规则、命名清理规则或返回结构
 4. 如果查找不到用户要的内容，则提示用户然后退出
 
@@ -55,7 +55,7 @@ description: 当用户提供 Swagger JSON 文件路径或 URL 或者 api doc 文
 
 ## 调用方式
 
-脚本入口位于当前 skill 目录下的 `index.js`，调用时应基于当前 skill 根目录拼接脚本路径，而不是基于业务项目目录拼接。
+脚本入口位于当前 skill 目录下的 `scripts/index.js`（即 `${CLAUDE_PLUGIN_ROOT}/skills/api-generator/scripts/index.js`），调用时应基于当前 skill 根目录拼接脚本路径，而不是基于业务项目目录拼接。
 
 ### 命令格式
 
@@ -104,7 +104,7 @@ node ./scripts/index.js "./api-docs.json" "用户模块" "/api/user/detail"
 
 1. 判断用户提供的是本地 JSON 路径还是远程 JSON URL
 2. 判断用户希望按 Tag/模块提取，还是按接口路径提取
-3. 使用当前 skill 目录下的 `index.js` 执行生成命令
+3. 使用当前 skill 目录下的 `scripts/index.js` 执行生成命令
 4. 返回脚本原始生成结果
 5. 如果用户要求落库，再把生成结果按目标项目现有风格整合到指定文件
 
@@ -175,7 +175,7 @@ export const selectRef = (data: SelectRefRequest): Promise<ApiResponse<SelectRef
 - 支持按模块与按路径两种提取方式
 - 保留 `operationId` 清理逻辑，会移除 `_1`、`_2` 以及 `UsingPOST`、`UsingGET` 等后缀
 - 保留 Git Bash 路径兼容处理逻辑
-- 保留默认 JSON 兜底行为，但跨项目使用时应显式传入 `--file`
+- 无默认本地 JSON 文件兜底，调用时必须通过 `-f` / `--file` 或位置参数提供 JSON 文件路径或 URL
 
 ## 资源说明
 

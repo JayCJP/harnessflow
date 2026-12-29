@@ -73,23 +73,23 @@ function fetchJson (url) {
   // 打印帮助信息
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`用法:
-  node .trae/skills/api-generator/index.js [选项] [参数]
+  node ./scripts/index.js [选项] [参数]
 
 选项:
   -m, --module <模块名>    提取指定模块下的所有接口
   -p, --path <接口路径>    提取指定路径的接口
-  -f, --file <文件或URL>   指定 api JSON 文件路径或远程 URL (默认使用本地的 api-docs.json)
+  -f, --file <文件或URL>   指定 api JSON 文件路径或远程 URL（必填，或通过位置参数传入）
   -t, --typescript          输出 TypeScript 语法的接口定义（默认输出 JavaScript + JSDoc）
   -h, --help               显示帮助信息
 
 示例:
-  node .trae/skills/api-generator/index.js -m "AI助理模块"
-  node .trae/skills/api-generator/index.js -p "/v1/ai_assistant/query_apply_scene"
-  node .trae/skills/api-generator/index.js -f "http://example.com/api-docs.json" -m "AI助理模块"
-  node .trae/skills/api-generator/index.js -f "./custom.json" -p "/api/test"
-  node .trae/skills/api-generator/index.js "直播间知识库模块" "/api/v1/zbKnowledge/select_ref"
-  node .trae/skills/api-generator/index.js -t -m "AI助理模块"
-  node .trae/skills/api-generator/index.js -t -p "/api/user/detail"
+  node ./scripts/index.js -f "./api-docs.json" -m "AI助理模块"
+  node ./scripts/index.js -f "./api-docs.json" -p "/v1/ai_assistant/query_apply_scene"
+  node ./scripts/index.js -f "http://example.com/api-docs.json" -m "AI助理模块"
+  node ./scripts/index.js -f "./custom.json" -p "/api/test"
+  node ./scripts/index.js "./api-docs.json" "直播间知识库模块" "/api/v1/zbKnowledge/select_ref"
+  node ./scripts/index.js -t -f "./api-docs.json" -m "AI助理模块"
+  node ./scripts/index.js -t -f "./api-docs.json" -p "/api/user/detail"
   `)
     process.exit(0)
   }

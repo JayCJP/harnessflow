@@ -71,7 +71,8 @@ fs.writeFileSync(goodInput, JSON.stringify({
 
 const s1 = runCli(['start', 'S-RUN', '订单导出', '--input', goodInput])
 ok('start --input 成功 (exit 0)', s1.status === 0 && s1.json.ok)
-ok('hasFigmaDesign 自动推导为 true', s1.json.hasFigmaDesign === true)
+ok('hasFigmaDesign 自动推导为 true，仅 Figma 时 prototypeRequired=false',
+  s1.json.hasFigmaDesign === true && s1.json.prototypeRequired === false)
 ok('.active-story 已写入指向 S-RUN', readActiveStory()?.storyId === 'S-RUN')
 ok('单例锁拦截第二个 start', runCli(['start', 'S-DUP', '另一个']).status === 1)
 
@@ -133,6 +134,11 @@ ok('Phase 2 多 batch 时 next 必派发 frontend-developer 且输出 batches(2)
   !next2.readyToAdvance &&
   Array.isArray(next2.batches) &&
   next2.batches.length === 2)
+ok('Phase 2 prompt 自动内联用户已确认裁决并列 requirement-analysis.md',
+  next2.agentPrompt.includes('用户已确认裁决') &&
+  next2.agentPrompt.includes('最多 10000 条') &&
+  next2.agentPrompt.includes('requirement-analysis.md') &&
+  next2.batches[0].agentPrompt.includes('最多 10000 条'))
 const adv23 = harness.advancePhase('S-RUN', 3)
 ok('advance 2→3 成功', adv23.exitCode === 0)
 
@@ -204,8 +210,20 @@ ok('--bypass 直接进入 Phase 2', bp.ok && bp.phase === 2)
 ok('--bypass Phase 2→3 跳过范围审计不报错', harness.advancePhase('S-HOTFIX', 3).exitCode === 0)
 const rb = harness.rollbackPhase('S-HOTFIX', 2)
 ok('rollback 3→2 成功', rb.exitCode === 0 && readStateFile('S-HOTFIX').phase === 2)
+const endRes = harness.endWorkflow()
+ok('end 清除 .active-story 并返回 resumeCommand',
+  endRes.ok && endRes.ended && readActiveStory() === null && String(endRes.resumeCommand || '').includes('resume S-HOTFIX'))
+ok('end 幂等', harness.endWorkflow().ok === true && harness.endWorkflow().ended === false)
+
+const pausedNext = harness.nextStep('S-HOTFIX')
+ok('paused 态 next 返回 blocked/paused 并给出 resume 命令',
+  pausedNext.status === 'blocked' && pausedNext.recovery?.type === 'paused' && String(pausedNext.recovery.command || '').includes('resume S-HOTFIX'))
+
+const resumed = harness.resumeWorkflow('S-HOTFIX')
+ok('resume 恢复 running 状态并重建 .active-story 写保护锁',
+  resumed.ok && resumed.resumed && readStateFile('S-HOTFIX').status === 'running' && readActiveStory()?.storyId === 'S-HOTFIX')
+ok('resume 后 next 恢复正常派发', harness.nextStep('S-HOTFIX').status === 'ready')
 harness.endWorkflow()
-ok('end 幂等且清除 .active-story', readActiveStory() === null && harness.endWorkflow().ok === true)
 
 // ── 5. 历史 7-Phase Story 终态兼容 ──
 section('5. 历史 7-Phase Story（phase=5/6, status=running）不误报活跃')
@@ -219,5 +237,116 @@ fs.writeFileSync(path.join(legacyDir, 'e2e-state.json'), JSON.stringify({
 ok('getPhaseName(6) 返回「工作流完成」而非「未知」', getPhaseName(6) === '工作流完成')
 ok('getStatus().workflows 不再把 phase>=5 的历史 running Story 报为活跃',
   !harness.getStatus().workflows.some(w => w.storyId === 'S-LEGACY-P6'))
+
+// ── 6. 原型强门控 + 返工报错注入 + status→coverage 纠偏 ──
+section('6. prototypeRequired 硬门控 / 返工报错透传 / status→coverage 纠偏')
+
+const protoInput = path.join(sandbox.root, 'proto-run.json')
+fs.writeFileSync(protoInput, JSON.stringify({
+  mode: 'run',
+  sources: {
+    prototypeUrls: ['https://modao.cc/proto/demo/sharing'],
+    terminal: 'PC'
+  }
+}))
+const sp = runCli(['start', 'S-PROTO', '原型强门控测试', '--input', protoInput])
+ok('带 prototypeUrls 建流成功且 prototypeRequired=true', sp.status === 0 && sp.json.prototypeRequired === true)
+
+const nextProto0 = harness.nextStep('S-PROTO')
+ok('Phase 0 expectedOutputs 与 prompt 自动包含 prototype-analysis.md 与契约字段提醒',
+  Array.isArray(nextProto0.expectedOutputs) &&
+  nextProto0.expectedOutputs.includes('prototype-analysis.md') &&
+  nextProto0.agentPrompt.includes('prototype-analysis.md') &&
+  nextProto0.agentPrompt.includes('勿写 `status`'))
+
+const pDir = sandbox.storyDir('S-PROTO')
+fs.writeFileSync(path.join(pDir, 'requirement-analysis.md'), '# 需求\n')
+fs.writeFileSync(path.join(pDir, 'open-questions.json'), JSON.stringify({ questions: [] }))
+// 故意省略 prototype-analysis.md，且把 FP-2 的 coverage 错写成 status
+fs.writeFileSync(path.join(pDir, 'acceptance-criteria.json'), JSON.stringify({
+  featurePoints: [
+    { id: 'FP-1', coverage: 'covered', acIds: ['AC-1'] },
+    { id: 'FP-2', status: 'deferred', deferredReason: '后端负责' }
+  ],
+  criteria: [{ id: 'AC-1', description: '基础功能' }]
+}, null, 2))
+
+const advProtoFail = harness.advancePhase('S-PROTO', 1)
+ok('缺 prototype-analysis.md 且 FP-2 误写 status 时门控拦截', advProtoFail.exitCode === 1)
+const nextProtoRework = harness.nextStep('S-PROTO')
+ok('Phase 0 返工 prompt 直接注入本轮门控报错与 status→coverage 精准纠偏指引',
+  nextProtoRework.status === 'ready' &&
+  nextProtoRework.agentPrompt.includes('本轮为返工') &&
+  nextProtoRework.agentPrompt.includes('本轮门控报错') &&
+  nextProtoRework.agentPrompt.includes('status="deferred"') &&
+  nextProtoRework.agentPrompt.includes('prototype-analysis.md'))
+
+// 补齐 prototype-analysis.md 并修正 coverage 后通过
+fs.writeFileSync(path.join(pDir, 'prototype-analysis.md'), '# 原型分析\n')
+fs.writeFileSync(path.join(pDir, 'acceptance-criteria.json'), JSON.stringify({
+  featurePoints: [
+    { id: 'FP-1', coverage: 'covered', acIds: ['AC-1'] },
+    { id: 'FP-2', coverage: 'deferred', deferredReason: '后端负责' }
+  ],
+  criteria: [{ id: 'AC-1', description: '基础功能' }]
+}, null, 2))
+ok('补齐 prototype-analysis.md 与修正 coverage 后 0→1 通过', harness.advancePhase('S-PROTO', 1).exitCode === 0)
+harness.endWorkflow()
+
+// ── 7. Git 基线记录与 Phase 4 分支/分叉预检 ──
+section('7. start 记录 gitBaseline 与 Phase 4 分支基线预检')
+
+const gitRepo = path.join(sandbox.root, 'git-precheck-repo')
+fs.mkdirSync(gitRepo, { recursive: true })
+const gitRun = (args) => spawnSync('git', args, { cwd: gitRepo, encoding: 'utf-8' })
+gitRun(['init', '-b', 'dev'])
+gitRun(['config', 'user.email', 'test@example.com'])
+gitRun(['config', 'user.name', 'Tester'])
+fs.writeFileSync(path.join(gitRepo, 'README.md'), 'init\n')
+gitRun(['add', 'README.md'])
+gitRun(['commit', '-m', 'init'])
+gitRun(['checkout', '-b', 'prod-txnj'])
+fs.writeFileSync(path.join(gitRepo, 'prod.txt'), 'prod only\n')
+gitRun(['add', 'prod.txt'])
+gitRun(['commit', '-m', 'prod commit'])
+gitRun(['checkout', 'dev'])
+fs.writeFileSync(path.join(gitRepo, 'dev.txt'), 'dev only\n')
+gitRun(['add', 'dev.txt'])
+gitRun(['commit', '-m', 'dev commit'])
+gitRun(['checkout', 'prod-txnj'])
+
+const runCliInGitRepo = (args) => {
+  const r = spawnSync(process.execPath, [HARNESS_JS, ...args], {
+    cwd: gitRepo,
+    encoding: 'utf-8',
+    env: {
+      ...process.env,
+      CODEBUDDY_PROJECT_DIR: gitRepo,
+      CLAUDE_PROJECT_DIR: gitRepo
+    }
+  })
+  let json = null
+  try { json = JSON.parse((r.stdout || '').trim()) } catch (e) {}
+  return { status: r.status, json, stdout: r.stdout, stderr: r.stderr }
+}
+
+const sg = runCliInGitRepo(['start', 'S-GIT', '分支预检测试', '--bypass'])
+ok('git 仓建流成功', sg.status === 0 && sg.json.ok)
+const gitState = JSON.parse(fs.readFileSync(path.join(gitRepo, '.codebuddy', 'plans', 'S-GIT', 'e2e-state.json'), 'utf-8'))
+ok('start 自动记录 gitBaseline.branch=prod-txnj 与短 commit',
+  gitState.gitBaseline && gitState.gitBaseline.branch === 'prod-txnj' && typeof gitState.gitBaseline.commit === 'string' && gitState.gitBaseline.commit.length >= 7)
+
+// 推进到 Phase 4 并检查 next 注入的 Git 分支基线预检
+runCliInGitRepo(['advance', 'S-GIT', '3'])
+fs.writeFileSync(path.join(gitRepo, '.codebuddy', 'plans', 'S-GIT', 'code-review.json'), JSON.stringify({ issues: [] }))
+runCliInGitRepo(['advance', 'S-GIT', '4'])
+const nextGit4 = runCliInGitRepo(['next', 'S-GIT'])
+ok('Phase 4 prompt 注入 Git 分支基线预检（受保护生产分支告警 + 与 dev 分叉提示）',
+  nextGit4.status === 0 &&
+  nextGit4.json.agentPrompt.includes('Git 分支基线预检') &&
+  nextGit4.json.agentPrompt.includes('受保护/生产分支 `prod-txnj`') &&
+  nextGit4.json.agentPrompt.includes('领先 1 commits / 落后 1 commits') &&
+  nextGit4.json.agentPrompt.includes('存在历史分叉'))
+runCliInGitRepo(['end'])
 
 summarize(sandbox)

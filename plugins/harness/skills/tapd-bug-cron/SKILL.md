@@ -72,7 +72,7 @@ reopened 判定也失去依据。
 
 ### 铁律 1：有进行中的 harness → 本轮直接返回
 
-定时任务第 0 步检查激活锁：读 `.codebuddy/plans/.active-story`（或执行 `node ${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js status`）：
+定时任务第 0 步检查激活锁：读 `.codebuddy/plans/.active-story`（或执行 `node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" status`）：
 
 | 情况 | 动作 |
 |---|---|
@@ -90,14 +90,14 @@ reopened 判定也失去依据。
 TAPD 只说「它现在是 reopened」，不说「这个 reopened 是不是我修出来的」。
 判断依据在 `bug-list.json` 的 `writeback` 字段（由 `tapd-writeback.js --record` 写入）。
 
-完整四态分流见 [assets/fix-prompt-template.md](assets/fix-prompt-template.md) 第 3 步，核心是：
+完整四态分流见 [assets/fix-prompt-template.md](assets/fix-prompt-template.md) 第 2 步，核心是：
 
 | 情形 | 判据 | 含义 |
 |---|---|---|
-| 新缺陷 | `bugs[]` 里找不到该 bugId | 首次进入，正常分析 |
-| 真打回 | 有 `writeback` 且评论时间晚于 `commentedAt` | 我们修完测试又复现，要重新查根因 |
-| 疑似误操作 | 有 `writeback` 但评论时间早于或等于 | 状态变了没人说话，读一次评论确认 |
-| 分类变化 | `commentKind` 是 `to_backend`/`to_collab` | 我们从没修过，是别人修了被打回，需重新分类 |
+| A. 新缺陷 | `bugs[]` 里找不到该 bugId | 首次进入，正常分析 |
+| B. 已回写且 `reopened` | 有 `writeback` 且 TAPD 为 `reopened`，实时比对评论时间 | 晚于 `commentedAt` → 真打回（若 `commentKind` 为 `to_backend`/`to_collab` 则重新分类）；早于或等于 → 疑似误操作，读一次评论确认 |
+| C. 已分析未回写 | 找到但无 `writeback` | 上轮未走到修复或分类待修正，重新分析 |
+| D. 已回写且仍 `new` | 有 `writeback` 且 TAPD 仍为 `new` | 已修复待人工流转，**跳过** |
 
 评论时间通过**实时调 `get_comments`** 获得，与 `writeback.commentedAt` 比对 ——
 不在 `bug-list.json` 里存 `lastCommentAt`（避免为单一用途增加契约字段）。

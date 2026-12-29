@@ -19,7 +19,7 @@ node ./scripts/index.js -f "https://example.com/api-docs.json" -p "/api/order/cr
 
 # TypeScript 输出模式
 node ./scripts/index.js -t -f "./api-docs.json" -m "模块名"
-node ./scripts/index.js -t -p "/api/user/detail"
+node ./scripts/index.js -t -f "./api-docs.json" -p "/api/user/detail"
 
 # 智能推断模式（无需显式参数名）
 node ./scripts/index.js "https://example.com/api-docs.json" "订单模块"
@@ -66,14 +66,14 @@ test-parser.js              -- 集成测试/调试脚本（硬编码测试数据
 
 ### 关键设计决策
 
-1. **operationId 清理**（`swagger-parser.js:222`）：移除 `_1`/`_2` 数字后缀和 `UsingPOST`/`UsingGET` 等方法后缀
-2. **Git Bash 路径兼容**（`index.js:34-42`）：`sanitizePath()` 处理 Git Bash 将 `/api/xxx` 转为 `D:/path/to/api/xxx` 的问题
-3. **/ai-dev 前缀兜底**（`index.js:131-137`）：路径未命中时自动尝试添加/移除 `/ai-dev` 前缀
+1. **operationId 清理**（`swagger-parser.js`：`generateJSDoc` / `deriveInterfaceName` / `generateTypeScript`）：移除 `_1`/`_2` 数字后缀和 `UsingPOST`/`UsingGET` 等方法后缀
+2. **Git Bash 路径兼容**（`scripts/index.js`：`sanitizePath()`）：处理 Git Bash 将 `/api/xxx` 转为 `D:/path/to/api/xxx` 的问题
+3. **/ai-dev 前缀兜底**（`scripts/index.js`：路径提取逻辑）：路径未命中时自动尝试添加/移除 `/ai-dev` 前缀
 4. **生成的函数使用模板变量**：`${ai_url}` 作为 baseURL 前缀，由调用方所在项目提供
 
 ## 执行原则（来自 SKILL.md）
 
-- 优先将用户输入的文件或 URL 显式传入 `--file` 参数
+- 必须将用户输入的文件或 URL 显式传入 `--file` 参数（脚本无默认 JSON 文件兜底）
 - 面向任意项目使用，不假设当前仓库存放的 JSON 文件路径
 - 输出以脚本生成结果为准，不擅自改写解析规则、命名清理规则或返回结构
 - 脚本调用路径应基于当前 skill 根目录拼接，而非业务项目目录

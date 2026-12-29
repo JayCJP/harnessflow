@@ -23,7 +23,7 @@ Harness Marketplace —— 一个 **AI 编程助手的插件市场仓库**（同
 
 **轻脚本底线护栏 + Markdown 规则驱动。**
 
-- `scripts/commands/harness.js` 是**工作流唯一 CLI 入口**（统一提供 `start` / `refresh-input` / `status` / `end` / `next` / `advance` / `rollback` / `fix-loop` / `confirm` / `amend-scope` / `archive` / `restore` / `list` / `archive-status`）
+- `scripts/commands/harness.js` 是**工作流唯一 CLI 入口**（统一提供 `start` / `resume` / `refresh-input` / `status` / `end` / `next` / `advance` / `rollback` / `fix-loop` / `confirm` / `amend-scope` / `archive` / `restore` / `list` / `archive-status`）
 - `scripts/hooks/guard.js` 是**统一写保护守卫**：保护 `e2e-state.json` / `.active-story`、禁止手写 `open-questions.json` 的 `confirmation`、非 Phase 2 禁写 `src/`（覆盖文件工具与 Bash 通道）、按 Phase 锁定核心契约文件
 - `scripts/lib/contracts.js` + `scripts/services/policy.js` 用**原生 JS 底线校验**约束产出物（允许额外字段，只校验下游强依赖字段与交叉引用）
 - `scripts/lib/paths.js` **只允许依赖 node 内建 fs/path**，不得 require 仓库内其他模块（断掉 story-state / debug-log 的循环依赖）

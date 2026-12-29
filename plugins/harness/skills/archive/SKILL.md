@@ -10,16 +10,14 @@ description: 归档 Story 全部文件 / 复档恢复 / 查看归档历史，归
 ## 命令一览
 
 ```bash
-HARNESS=${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js
-
-node $HARNESS archive <storyId> [--dry-run] [--round <N>] [--force]
-node $HARNESS restore <storyId> [--round <N>] [--force] [--keep-archive]
-node $HARNESS list <storyId>
-node $HARNESS archive-status <storyId>
+node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" archive <storyId> [--dry-run] [--round <N>] [--force]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" restore <storyId> [--round <N>] [--force] [--keep-archive]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" list <storyId>
+node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" archive-status <storyId>
 ```
 
 ## 说明
 
 - **终态保护**：主流程未到 Phase 5（`status !== 'completed'`）时默认拒绝归档，需 `--force`。
 - **身份卡保留**：`story-info.json` 留在 root 不移动，归档后仍可直接查到标题、TAPD 链接/工作区/需求 ID 及仓库列表，且 `tapd-bug-cron` 归档后可直接用同一 `storyId` 重新发起 `/start fixbugs`。
-- **复档**：默认移动归档文件回 root，加 `--keep-archive` 改为复制；root 已有同名文件时需 `--force`。
+- **复档行为**：默认将归档文件移回 root（加 `--keep-archive` 改为复制），root 已有同名文件时需 `--force`；root 已有 `debug.jsonl` 时保留最新根日志而不覆盖。复档只把 `e2e-state.json` 恢复为 `running`，**不会自动写 `.active-story`**；如需激活锁继续推进，执行 `harness.js resume <storyId>`（或走 `/start`）。

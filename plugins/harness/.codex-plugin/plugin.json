@@ -1,6 +1,6 @@
 {
   "name": "harness",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "description": "Harness Engineering end-to-end workflow for requirements, planning, development, code review, knowledge-base update, and Git/MR delivery.",
   "author": {
     "name": "Harness Team",

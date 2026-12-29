@@ -41,7 +41,7 @@ description: "两步极速检索项目代码知识库（.docs/llm-knowledge/）�
 
 ### 兜底策略
 
-仅当 `kb-query` 与 `graphify` 均未命中具体文件时，再使用 `Grep` / `Glob` 精搜源码；避免跳过 `kb.json` 直接全仓盲搜，避免一次加载全部域文档。
+仅当 `kb-query` 与 `graphify` 均未命中具体文件时，再使用源码文本/文件搜索（`Grep` / `Glob` / `search_content` / `search_file`）精搜源码；避免跳过 `kb.json` 直接全仓盲搜，避免一次加载全部域文档。
 
 ## 输出规范
 

@@ -42,10 +42,11 @@ description: >
 
 ```
 ① node capture.js run --url <原型链接> --work-dir <storyDir>/prototype-work [--title <需求标题>]
-   ↓ 读 stdout JSON（默认只打摘要；逐页全文读 <storyDir>/prototype-work/capture-result.json）
-② status 为 ok / partial？ → 直接进第 ④ 步
-   status 为 need_llm？    → 读 needLlm[]，必要时用 probe / page 子命令补，再重跑
-   status 为 failed？      → 读 errorLayer 与 error 判断原因（见下方降级处理）
+   ↓ 读 stdout 摘要 JSON（status / summary / resultFile / 逐页简表）；
+     若需查看 needLlm[] / degradations[] / nextAction / 逐页全文，读 <storyDir>/prototype-work/capture-result.json
+② status 为 ok / partial？ → 直接进第 ④ 步（partial 读 capture-result.json 中页内 degradations）
+   status 为 need_llm？    → 读 capture-result.json 的 needLlm[]，必要时用 probe / page 子命令补，再重跑
+   status 为 failed？      → 读 errors[] 与失败页 pages[].reason 判断原因（见下方降级处理）
    ↓
 ③ 如补抓了页面：node capture.js page --work-dir <dir> --target <ref|css> --name <中文名>
    完了重跑 render 重出材料（不必重开浏览器）
@@ -89,20 +90,19 @@ node "<skill 根>/scripts/capture.js" <子命令> [选项]
 
 `run` / `page` 的 stdout 是统一信封 JSON，**stdout 只有 JSON，日志走 stderr**：
 
-> `run` **默认只打摘要**（`status` + `summary` + 逐页 `index/name/status/screenshot/notes 条数`），
-> 逐页全文仍在 `<work-dir>/capture-result.json`。显式加 `--full` 才把全量 JSON 打到 stdout。
-> 所以：看整体状态读 stdout，读某页说明时直接读 result 文件，别让全量 notes 灌满上下文。
+> `run` **默认只打摘要**（`schemaVersion` / `command` / `ok` / `status` / `title` / `url` / `summary` / `resultFile` / `screenshotDir` + 逐页 `index/name/status/screenshot/notes 条数`），
+> 完整字段（`needLlm[]` / `nextAction` / `errors[]` / 逐页 `degradations` / `notes` / `fields`）落盘在 `<work-dir>/capture-result.json`（显式加 `--full` 才会全量打到 stdout）。
+> 因此：看整体状态读 stdout，进入 `need_llm` / `partial` / `failed` 或查单页详情时直接读 `capture-result.json`，避免把全量 notes 灌满上下文。
 
-| 字段 | 含义 |
+| 字段（完整结果 `capture-result.json` / `--full`） | 含义 |
 |---|---|
 | `schemaVersion` | 契约版本（渲染材料时校验） |
 | `ok` | 本次命令是否正常执行完（`partial` / `need_llm` 也算 true） |
 | `status` | 整体状态：`ok` / `partial` / `need_llm` / `failed` / `skipped` |
-| `pages[]` | 逐页记录（含 `status` / `degradations` / `notes` / `fields` / `screenshot`） |
+| `pages[]` | 逐页记录（含 `status` / `reason` / `degradations` / `notes` / `fields` / `screenshot`） |
 | `needLlm[]` | **需要你介入的页面清单**（含 `reason` / `probe` / `nextAction`） |
 | `nextAction` | 当前状态下建议的下一步（文案来自脚本常量） |
-| `errorLayer` | 失败层次：`spawn`（进程起不来）/ `cli`（命令层）/ `business`（业务层） |
-| `errors[]` | 错误文本 |
+| `errors[]` | 错误文本（前置检查失败、打开失败或命令层异常详情） |
 
 **退出码**：`0` = 可继续（含 `partial` / `need_llm`）；`1` = 有失败页；`2` = 前置条件不满足。
 `need_llm` **不是失败**，不要因为退出码非 0 就中止流程。
@@ -132,7 +132,7 @@ node "<skill 根>/scripts/capture.js" <子命令> [选项]
 > npm install -g @playwright/cli@latest
 > playwright-cli install-browser   # 首次运行也会自动下载浏览器，可省略
 > ```
-> 不想全局安装可用 `npx playwright cli <command>` 等价替代。
+> 不想全局安装可用 `npx @playwright/cli <command>` 等价替代。
 > 安装来源以 https://playwright.dev/agent-cli/installation 为准。
 
 ## 按需加载

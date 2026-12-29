@@ -56,25 +56,43 @@ function debugFilePath (storyId, round) {
 }
 
 /**
- * 从文件尾部读取最后一条记录的 seq（文件为追加型，尾读 8KB 足够）
+ * 从文件尾部读取最后一条记录的 seq（文件为追加型，自适应倍增尾读窗口，
+ * 避免单条大记录超过 8KB（如多 batch 的 Phase 2 next 输出）时半行截断导致 seq 归零）
  * @param {string} filePath - debug.jsonl 路径
  * @returns {number} 最后一条的 seq，无记录时返回 0
  */
 function lastSeq (filePath) {
+  let fd = null
   try {
     const size = fs.statSync(filePath).size
     if (size === 0) return 0
-    const readLen = Math.min(size, 8192)
-    const fd = fs.openSync(filePath, 'r')
-    const buf = Buffer.alloc(readLen)
-    fs.readSync(fd, buf, 0, readLen, size - readLen, null)
-    fs.closeSync(fd)
-    const lines = buf.toString('utf-8').split('\n').filter(Boolean)
-    const last = lines[lines.length - 1]
-    const seq = JSON.parse(last).seq
-    return Number.isFinite(seq) ? seq : 0
+    fd = fs.openSync(filePath, 'r')
+    let readLen = Math.min(size, 16384)
+    while (true) {
+      const offset = size - readLen
+      const buf = Buffer.alloc(readLen)
+      fs.readSync(fd, buf, 0, readLen, offset, null)
+      const trimmed = buf.toString('utf-8').replace(/[\r\n]+$/, '')
+      const lastNl = trimmed.lastIndexOf('\n')
+      if (lastNl >= 0 || offset === 0) {
+        const lastLine = lastNl >= 0 ? trimmed.slice(lastNl + 1) : trimmed
+        if (!lastLine) return 0
+        try {
+          const seq = JSON.parse(lastLine).seq
+          return Number.isFinite(seq) ? seq : 0
+        } catch (e) {
+          if (offset === 0) return 0
+        }
+      }
+      if (readLen >= size) return 0
+      readLen = Math.min(size, readLen * 2)
+    }
   } catch (e) {
     return 0
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch (e) { /* 忽略 */ }
+    }
   }
 }
 

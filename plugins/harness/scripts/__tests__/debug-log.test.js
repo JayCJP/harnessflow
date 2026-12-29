@@ -86,6 +86,18 @@ ok('截断记录保留 preview 与原始长度',
   truncatedRec.data._originalLength > debugLog.MAX_PAYLOAD_CHARS)
 ok('未超限记录不截断', all[0].truncated === false && all[0].hash === null)
 
+// 单行超过 8KB/16KB（如多 batch 的 Phase 2 next 输出或截断记录）后追加新记录，seq 必须继续单调递增不得归零
+ensureStoryDir('DBG-BIGSEQ')
+debugLog.record('DBG-BIGSEQ', 'script_output', { step: 1 })
+debugLog.record('DBG-BIGSEQ', 'script_output', { batches: 'B'.repeat(20 * 1024) })
+debugLog.record('DBG-BIGSEQ', 'method_output', { lint: 'ok' })
+debugLog.record('DBG-BIGSEQ', 'script_output', { huge: 'H'.repeat(debugLog.MAX_PAYLOAD_CHARS + 5000) })
+debugLog.record('DBG-BIGSEQ', 'state_change', { phase: 3 })
+const bigSeqRecs = debugLog.read('DBG-BIGSEQ')
+ok('单行超 20KB 与 64KB 截断后 seq 仍严格单调递增 1..5（不归零撞车）',
+  bigSeqRecs.map(r => r.seq).join(',') === '1,2,3,4,5',
+  bigSeqRecs.map(r => r.seq).join(','))
+
 // ════════════════════════════════════════════════════════════
 section('5. 静默失败（绝不抛错）')
 

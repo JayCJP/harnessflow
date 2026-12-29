@@ -14,9 +14,7 @@ description: >
 - **必须已启动 Figma 桌面客户端**并打开了对应的设计文件。
 - 若未运行，需告知用户并停止执行。**禁止**回退使用缓存数据。
 
-### Figma MCP 通用执行策略（从 figma skill 合并而来）
-
-> 本 skill 统一承载「读 Figma 设计稿」的全部策略，替代独立的 `figma` skill。
+### Figma MCP 执行策略
 
 1. **立即调用**：检测到设计稿意图立即调用 Figma MCP 工具，100% 还原设计稿。
 2. **重试机制**：第一次调用失败自动重试，最多重试 2 次（总共尝试 3 次）。
@@ -130,7 +128,7 @@ frame 分类规则（供识别用）：
 | 情况 | 处理 |
 |------|------|
 | ✅ 找到唯一对应 node | 绑定该 nodeId，`matchConfidence` 按规则置信度标 `high`/`medium` |
-| ⚠️ 找到多个候选 | 取语义最接近的一个，`matchConfidence` 标 `medium`，`path` 注明其他候选供复核 |
+| ⚠️ 找到多个候选 | 取语义最接近的一个，`matchConfidence` 标 `medium`，用 `note` 注明其他候选供复核 |
 | ❌ 找不到对应 node | **不硬凑、不钻取兜底**，标 `matched: false` + `reason: "无对应设计稿"` |
 
 > **关键约束：找不到就不匹配。** 不要为了凑满清单而递归钻取到子控件、不要用启发式硬猜。开发工程师对「无对应设计稿」的组件自行实现。
@@ -139,13 +137,12 @@ frame 分类规则（供识别用）：
 
 ```
 vueComponents:
-  - AgentGroupDialog.vue  / 编辑分组弹窗    → Figma「编辑分组弹窗」node 3020:83533 ✅ high
-  - AssignRuleTable.vue   / 分配规则表格    → Figma「分配规则-表格」node 3020:78250 ✅ high
-  - GroupNameInput.vue    / 分组名称输入框  → Figma 无对应 frame        ❌ 无对应设计稿（不钻取）
-  - SaveButton.vue        / 保存按钮        → Figma 无对应 frame        ❌ 无对应设计稿（不钻取）
+  - AgentGroupDialog.vue    / 编辑分组弹窗    → Figma「编辑分组弹窗」node 3020:83533 ✅ high
+  - AssignRuleTable.vue     / 分配规则表格    → Figma「分配规则-表格」node 3020:78250 ✅ high
+  - ExportConfirmDialog.vue / 导出确认弹窗    → Figma 无对应 frame                  ❌ 无对应设计稿（不硬凑）
 ```
 
-`GroupNameInput.vue` / `SaveButton.vue` 是组件内部子控件，Figma 没有为它们单独建 frame，**不匹配**。开发工程师实现 `AgentGroupDialog.vue` 时通过该弹窗 node 的 `get_design_context` 自行还原内部控件。
+`ExportConfirmDialog.vue` 是独立 Vue 组件文件但 Figma 中没有单独画板，标记为 `matched: false`；至于弹窗内部的输入框/保存按钮属于 `AgentGroupDialog.vue` 内部控件，本身就不应拆入 `vueComponents`，开发工程师通过该弹窗 node 的 `get_design_context` 一并还原。
 
 ### 第 4 步：构造 node 完整链接
 
@@ -196,8 +193,7 @@ https://www.figma.com/design/{fileKey}/{fileName}?node-id={dashNodeId}&m=dev
       "vueComponents": [
         { "file": "AgentGroupDialog.vue", "name": "编辑分组弹窗" },
         { "file": "AssignRuleTable.vue", "name": "分配规则表格" },
-        { "file": "GroupNameInput.vue", "name": "分组名称输入框" },
-        { "file": "SaveButton.vue", "name": "保存按钮" }
+        { "file": "ExportConfirmDialog.vue", "name": "导出确认弹窗" }
       ],
       "figmaRefs": [
         {
@@ -217,14 +213,9 @@ https://www.figma.com/design/{fileKey}/{fileName}?node-id={dashNodeId}&m=dev
           "matchConfidence": "high"
         },
         {
-          "vueFile": "GroupNameInput.vue",
+          "vueFile": "ExportConfirmDialog.vue",
           "matched": false,
-          "reason": "无对应设计稿（Figma 未为该子控件单独建 frame，属 AgentGroupDialog 内部实现）"
-        },
-        {
-          "vueFile": "SaveButton.vue",
-          "matched": false,
-          "reason": "无对应设计稿（Figma 未为该子控件单独建 frame，属 AgentGroupDialog 内部实现）"
+          "reason": "无对应设计稿（Figma 未为该弹窗单独建 frame，按现有通用确认弹窗样式实现）"
         }
       ]
     }
@@ -242,7 +233,8 @@ https://www.figma.com/design/{fileKey}/{fileName}?node-id={dashNodeId}&m=dev
 
 写入路径：`.codebuddy/plans/<storyId>/figma-frame-inventory.json`
 
-> **注意**：本 skill 只产出这一个文件。不再产出 `figma-component-map.md`（已废弃）。设计稿完整内容由开发 Agent（Phase 2）通过 `get_design_context` 自行拉取，任务规划师不拉设计细节。
+> **注意**：本 skill 只产出 `figma-frame-inventory.json` 这一个文件。设计稿完整内容由开发 Agent（Phase 2）通过 `get_design_context` 自行拉取，任务规划师不拉设计细节。
+> **门控边界（重要）**：`matched: false` 条目只写在 `figma-frame-inventory.json` 的 `tasks[].figmaRefs` 中；写入 `task-dag.json` 的 `task.figmaRefs[]` 时**仅保留已匹配项**（每项必含非空 `nodeId` 与 `link`，否则 Phase 1→2 门控 `contracts.js` 会报 `invalid_figma_ref`）。
 
 ## 设计稿内容拉取（开发工程师 Phase 2 专属，任务规划师不执行）
 
@@ -279,8 +271,7 @@ https://www.figma.com/design/{fileKey}/{fileName}?node-id={dashNodeId}&m=dev
 |---------|--------------|----------------|-----------|------|
 | AgentGroupDialog.vue | `3020:83533` | [链接](https://...) | high | ✅ 已匹配 |
 | AssignRuleTable.vue | `3020:78250` | [链接](https://...) | high | ✅ 已匹配 |
-| GroupNameInput.vue | — | — | — | ❌ 无对应设计稿 |
-| SaveButton.vue | — | — | — | ❌ 无对应设计稿 |
+| ExportConfirmDialog.vue | — | — | — | ❌ 无对应设计稿 |
 
 （设计规格不在此列出——由开发工程师 Phase 2 对已匹配 nodeId 调 get_design_context 拉取；未匹配组件自行实现）
 ```
@@ -312,12 +303,12 @@ https://www.figma.com/design/{fileKey}/{fileName}?node-id={dashNodeId}&m=dev
 
 - **每个链接必须是完整 URL**，含 `?node-id=...&m=dev` —— 不能只给节点 ID。
 - URL 中的 `node-id` 用 `-` 分隔（例如 `3020-83533`）；API 调用则用 `:`（例如 `3020:83533`）。
-- 产出物唯一：只产出 `figma-frame-inventory.json`（含 `frames` 全景清单 + `tasks` Vue 组件级绑定，不含 designSpec）。`figma-component-map.md` 已废弃。
+- 产出物唯一：只产出 `figma-frame-inventory.json`（含 `frames` 全景清单 + `tasks` Vue 组件级绑定，不含 `designSpec`）。
 - **绑定粒度 = 一个 Vue 组件 ↔ 一个 Figma node**。禁止把 Vue 组件内部的输入框/按钮/表格列拆出来单独绑定。禁止递归钻取到控件叶子节点。
 - **找不到对应 node 的 Vue 组件 → 标 `matched: false`，不硬凑、不钻取兜底。** 开发工程师对该组件自行实现。
 - **匹配只用 `get_metadata`**。**禁止**用 `get_design_context` 做匹配（那是 Phase 2 职责，且会拉冗余设计内容）。
 - **设计稿内容只由开发工程师 Phase 2 通过 `get_design_context` 拉取**，任务规划师只用 `get_metadata` 扫结构，不拉设计细节（避免重复调用）。
-- 任务规划师在 task-dag 中应为每个 UI task 写 `figmaRefs: [{vueFile, nodeId, name, link}]`（Vue 组件级一对一）；开发 agent 据此一次精准拉取，不做全量探索。
+- 任务规划师在 `task-dag.json` 中应为每个 UI task 仅写入**已匹配**的 `figmaRefs: [{ vueFile, nodeId, name, link }]`（每项必含 `nodeId` 与 `link`）；开发 agent 据此一次精准拉取，不做全量探索。
 - 若 `task-dag.json` 中的任务已含 `figmaRefs`/`figmaNodeId`，跳过启发式匹配——直接走精确提取。
 - 对于子画板数 >10 的页面，优先用 `get_metadata` 而非 `get_design_context`，避免内容被截断。
 - 以 `.` 开头的实例（例如 `.标题样式`）是 Figma 组件库组件——将其父 frame 的尺寸作为规格依据。
