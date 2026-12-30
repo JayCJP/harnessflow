@@ -287,7 +287,7 @@ function renderLimitations (pages) {
     lines.push('| 页码 | 页面 | 局限 | 建议处理 |', '|---|---|---|---|')
     for (const [a, b, c, d] of rows) lines.push(`| ${a} | ${b} | ${escapeCell(c)} | ${escapeCell(d)} |`)
     lines.push('')
-    lines.push('> 提醒：以上存疑项请需求分析师转为 `open-questions.json` 的**非 blocking** 待确认项。')
+    lines.push('> 提醒：以上存疑项请需求分析师转为 `open-questions.json` 条目标 `blocking: false`（非阻塞项，附 resolution 建议稿时不卡门控，默认按建议稿推进）。')
   }
   lines.push('')
   lines.push('> 本材料只呈现「看到了什么」，功能点归并、AC 推导、风险判断由需求分析师完成。')

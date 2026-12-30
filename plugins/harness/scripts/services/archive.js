@@ -2,7 +2,8 @@
  * archive.js — Story 归档、复档、归档列表与状态查询服务
  *
  * 归档规则：
- *   - 根目录固定保留 `story-info.json`（身份卡，供 tapd-bug-cron 与缺参回退续跑）与 `debug.jsonl`
+ *   - 根目录固定保留 `story-info.json`（静态身份与输入源档案）与 `debug.jsonl`
+ *   - `e2e-state.json`（当轮运行态）与业务产出物一并移入 `archive/round-{N}/`
  *   - 同时复制一份 `debug.jsonl` 快照进 `archive/round-{N}/`，保证 `debug-replay.js --round N` 可读
  *   - 若当前归档的 Story 正在 `.active-story` 激活态，自动清除指针解锁 `src/`
  *
@@ -21,20 +22,14 @@ const {
   readActiveStory,
   clearActiveStory,
   readStoryInfo,
-  markStoryInfoArchived,
-  markStoryInfoRestored
+  getStoryTitle,
+  recordStoryInfoArchive
 } = require('../lib/story-state')
 
 const PRESERVE_ON_ARCHIVE = [ARTIFACT.STORY_INFO, ARTIFACT.DEBUG]
 
 function stripStoryPrefix (s) {
   return s ? String(s).replace(/^(plans\/|\.codebuddy\/plans\/)/i, '') : null
-}
-
-function isArchivedRoot (storyDir) {
-  if (!fs.existsSync(storyDir)) return false
-  return !fs.readdirSync(storyDir, { withFileTypes: true })
-    .some(e => e.isFile() && !PRESERVE_ON_ARCHIVE.includes(e.name))
 }
 
 function listRoundNumbers (storyDir) {
@@ -44,6 +39,14 @@ function listRoundNumbers (storyDir) {
     .filter(e => e.isDirectory() && /^round-(\d+)$/.test(e.name))
     .map(e => parseInt(e.name.replace('round-', ''), 10))
     .sort((a, b) => a - b)
+}
+
+function isArchivedRoot (storyDir) {
+  if (!fs.existsSync(storyDir)) return false
+  const rounds = listRoundNumbers(storyDir)
+  if (rounds.length === 0) return false
+  return !fs.readdirSync(storyDir, { withFileTypes: true })
+    .some(e => e.isFile() && !PRESERVE_ON_ARCHIVE.includes(e.name))
 }
 
 function collectFiles (dir, excludeTop = [], prefix = '') {
@@ -84,6 +87,7 @@ function archiveStory (storyId, opts = {}) {
 
   const now = new Date().toISOString()
   const phaseReached = state && !state._parseError ? state.phase : null
+  const mode = state && !state._parseError ? state.mode : undefined
   if (state && !state._parseError) {
     state.status = 'archived'
     state.archivedAt = now
@@ -113,11 +117,12 @@ function archiveStory (storyId, opts = {}) {
     }
   }
 
-  markStoryInfoArchived(storyId, {
+  recordStoryInfoArchive(storyId, {
     archivedAt: now,
     archiveRound: round,
     archiveDir: toPosix(targetDir),
-    phaseReached
+    phaseReached,
+    mode
   })
 
   const active = readActiveStory()
@@ -175,7 +180,6 @@ function restoreStory (storyId, opts = {}) {
     state.updatedAt = now
     writeStateFile(storyId, state)
   }
-  markStoryInfoRestored(storyId, { restoredAt: now, restoredFromRound: round })
 
   return { ok: true, action: 'restore', storyId, round, restoredCount: files.length }
 }
@@ -183,6 +187,7 @@ function restoreStory (storyId, opts = {}) {
 function listArchives (storyId) {
   storyId = stripStoryPrefix(storyId)
   const storyDir = getStoryDir(storyId)
+  const title = getStoryTitle(storyId) || null
   const rounds = listRoundNumbers(storyDir).map(r => {
     const dir = archiveRoundDir(storyId, r)
     const files = collectFiles(dir)
@@ -192,7 +197,8 @@ function listArchives (storyId) {
       round: r,
       fileCount: files.length,
       phaseReached: state ? state.phase : null,
-      title: state ? state.title : null,
+      mode: state ? state.mode : null,
+      title,
       archivedAt: state ? state.archivedAt : null
     }
   })
@@ -204,19 +210,21 @@ function archiveStatus (storyId) {
   const storyDir = getStoryDir(storyId)
   const info = readStoryInfo(storyId)
   const state = readStateFile(storyId)
+  const rounds = listRoundNumbers(storyDir)
   return {
     ok: true,
     storyId,
     exists: fs.existsSync(storyDir),
     archived: isArchivedRoot(storyDir),
-    rounds: listRoundNumbers(storyDir),
+    rounds,
     phase: state && !state._parseError ? state.phase : null,
-    status: state && !state._parseError ? state.status : (info && !info._parseError ? info.status : null),
+    status: state && !state._parseError ? state.status : (rounds.length > 0 ? 'archived' : null),
     storyInfo: info && !info._parseError ? info : null
   }
 }
 
 module.exports = {
+  listRoundNumbers,
   archiveStory,
   restoreStory,
   listArchives,

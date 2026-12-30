@@ -15,13 +15,13 @@ const { getStoryDir } = require('./paths')
 const { ARTIFACT } = require('./artifacts')
 const { PHASE_ARTIFACTS } = require('./phases')
 const { loadRepos } = require('./repos')
-const { readStateFile } = require('./story-state')
+const { readStateFile, readStoryInfo } = require('./story-state')
 
 const ACCEPTANCE_CRITERIA_FILE = ARTIFACT.ACCEPTANCE_CRITERIA
 const OPEN_QUESTIONS_FILE = ARTIFACT.OPEN_QUESTIONS
 const TASK_DAG_JSON_FILE = ARTIFACT.TASK_DAG_JSON
 const FIGMA_FRAME_INVENTORY_FILE = ARTIFACT.FIGMA_FRAME_INVENTORY
-const STORY_INPUT_FILE = ARTIFACT.STORY_INPUT
+const STORY_INFO_FILE = ARTIFACT.STORY_INFO
 
 const VALID_BUG_CATEGORIES = ['frontend', 'backend', 'collab']
 const VALID_WRITEBACK_KINDS = ['fixed', 'to_backend', 'to_collab', 'manual']
@@ -49,17 +49,17 @@ function pushIssue (result, type, message, resolution = '') {
   result.errors.push(message)
 }
 
-// ─── 1. Story 原始输入校验与模式/来源推导 ───────────────────────
+// ─── 1. Story 信息卡（输入源契约）校验与模式/来源推导 ──────────
 
 /**
- * 校验 story-input.json 数据结构（下游强依赖数组类型，防静默关闭 Figma/原型门控）
+ * 校验 story-info.json（或 --input 文件）数据结构（下游强依赖数组类型，防静默关闭 Figma/原型门控）
  * @param {Object} data - 解析后的 JSON 对象
  * @returns {{ valid: boolean, errors: string[] }}
  */
-function validateStoryInputData (data) {
+function validateStoryInfoData (data) {
   const errors = []
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return { valid: false, errors: ['story-input.json 顶层必须是 JSON 对象'] }
+    return { valid: false, errors: ['story-info.json 顶层必须是 JSON 对象'] }
   }
 
   if (data.mode !== 'run' && data.mode !== 'fixbugs') {
@@ -102,9 +102,9 @@ function validateStoryInputData (data) {
 }
 
 /**
- * 从任意路径读取并校验 story-input.json（文件不存在即失败，供 start --input 使用）
+ * 从任意路径读取并校验 story-info / --input JSON 文件（文件不存在即失败，供 start 使用）
  */
-function validateStoryInputFile (filePath) {
+function validateStoryInfoFile (filePath) {
   if (!filePath || !fs.existsSync(filePath)) {
     return { valid: false, errors: [`输入文件不存在: ${filePath}`], data: null }
   }
@@ -112,54 +112,50 @@ function validateStoryInputFile (filePath) {
   try {
     data = JSON.parse(fs.readFileSync(filePath, 'utf-8'))
   } catch (e) {
-    return { valid: false, errors: [`story-input.json JSON 解析失败: ${e.message}`], data: null }
+    return { valid: false, errors: [`JSON 解析失败: ${e.message}`], data: null }
   }
-  const check = validateStoryInputData(data)
+  const check = validateStoryInfoData(data)
   return { valid: check.valid, errors: check.errors, data }
 }
 
-function readStoryInput (storyId) {
-  return readJsonArtifact(storyId, STORY_INPUT_FILE)
-}
-
 function getStoryMode (storyId) {
-  const input = readStoryInput(storyId)
-  if (input && !input._parseError && (input.mode === 'run' || input.mode === 'fixbugs')) {
-    return input.mode
-  }
   const state = readStateFile(storyId)
-  if (state && (state.mode === 'run' || state.mode === 'fixbugs')) {
+  if (state && !state._parseError && (state.mode === 'run' || state.mode === 'fixbugs')) {
     return state.mode
+  }
+  const info = readStoryInfo(storyId)
+  if (info && !info._parseError && (info.mode === 'run' || info.mode === 'fixbugs')) {
+    return info.mode
   }
   return 'run'
 }
 
 function detectFigmaSource (storyId) {
-  const input = readStoryInput(storyId)
-  if (!input || input._parseError) {
-    return { hasFigma: false, urls: [], reason: 'story-input.json 不存在或解析失败' }
+  const info = readStoryInfo(storyId)
+  if (!info || info._parseError) {
+    return { hasFigma: false, urls: [], reason: `${STORY_INFO_FILE} 不存在或解析失败` }
   }
-  const urls = Array.isArray(input.sources?.figmaUrls)
-    ? input.sources.figmaUrls.filter(isNonEmptyString)
+  const urls = Array.isArray(info.sources?.figmaUrls)
+    ? info.sources.figmaUrls.filter(isNonEmptyString)
     : []
   return {
     hasFigma: urls.length > 0,
     urls,
     reason: urls.length > 0
-      ? `story-input.json 提供了 ${urls.length} 个 Figma 链接`
-      : 'story-input.json 未提供 Figma 链接'
+      ? `${STORY_INFO_FILE} 提供了 ${urls.length} 个 Figma 链接`
+      : `${STORY_INFO_FILE} 未提供 Figma 链接`
   }
 }
 
 function isPrototypeRequired (storyId) {
-  const input = readStoryInput(storyId)
-  if (!input || input._parseError) {
-    return { required: false, reason: 'story-input.json 不存在或解析失败，未检测到原型链接' }
+  const info = readStoryInfo(storyId)
+  if (!info || info._parseError) {
+    return { required: false, reason: `${STORY_INFO_FILE} 不存在或解析失败，未检测到原型链接` }
   }
-  if (input.mode === 'fixbugs') {
+  if (info.mode === 'fixbugs') {
     return { required: false, reason: 'fixbugs 模式，Bug 修复无原型依赖' }
   }
-  const sources = input.sources || {}
+  const sources = info.sources || {}
   const protoCount = Array.isArray(sources.prototypeUrls) ? sources.prototypeUrls.filter(isNonEmptyString).length : 0
   const figmaCount = Array.isArray(sources.figmaUrls) ? sources.figmaUrls.filter(isNonEmptyString).length : 0
   if (protoCount > 0) {
@@ -274,6 +270,9 @@ function evaluateOpenQuestion (q) {
       : { state: 'confirmed', reason: '用户已确认' }
   }
   const hasProposal = isNonEmptyString(q.resolution)
+  if (q.blocking === false && hasProposal) {
+    return { state: 'assumed_proposal', reason: '非阻塞问题（blocking=false），默认按 resolution 建议稿推进，不阻塞门控' }
+  }
   return hasProposal
     ? { state: 'pending_confirmation', reason: '建议稿已就位，待用户确认' }
     : { state: 'no_proposal', reason: '缺少建议稿（resolution 为空）' }
@@ -286,6 +285,7 @@ function checkOpenQuestions (storyId) {
     unresolved: [],
     confirmed: [],
     confirmedInformal: [],
+    assumedProposal: [],
     pendingConfirmation: [],
     noProposal: [],
     errors: []
@@ -314,6 +314,7 @@ function checkOpenQuestions (storyId) {
     const { state } = evaluateOpenQuestion(q)
     if (state === 'confirmed') result.confirmed.push(q)
     else if (state === 'confirmed_informal') result.confirmedInformal.push(q)
+    else if (state === 'assumed_proposal') result.assumedProposal.push(q)
     else if (state === 'pending_confirmation') result.pendingConfirmation.push(q)
     else result.noProposal.push(q)
   }
@@ -707,9 +708,8 @@ function checkGitSubmit (storyId) {
 module.exports = {
   TASK_DAG_JSON_FILE,
   readJsonArtifact,
-  validateStoryInputData,
-  validateStoryInputFile,
-  readStoryInput,
+  validateStoryInfoData,
+  validateStoryInfoFile,
   getStoryMode,
   detectFigmaSource,
   isPrototypeRequired,

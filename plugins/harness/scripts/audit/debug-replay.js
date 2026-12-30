@@ -33,6 +33,7 @@
 const fs = require('fs')
 const path = require('path')
 const debugLog = require('../lib/debug-log')
+const { getStoryTitle } = require('../lib/story-state')
 const { getPhaseName } = require('../lib/phases')
 
 // ─── 参数解析 ──────────────────────────────────────────────────
@@ -80,8 +81,9 @@ if (opts.card !== undefined) {
     console.error(JSON.stringify({ error: `无 state_change 记录可重建（story=${storyId}）` }, null, 2))
     process.exit(1)
   }
+  const title = getStoryTitle(storyId)
   const lines = [
-    `⚡ Story ${storyId}${state.title ? ` 「${state.title}」` : ''}`,
+    `⚡ Story ${storyId}${title ? ` 「${title}」` : ''}`,
     `   Phase: ${state.phase != null ? `${state.phase} (${getPhaseName(state.phase)})` : '?'} · 状态: ${state.status || '?'}`,
     `   模式: ${state.mode || 'run'} · 更新: ${state.updatedAt || '?'}`,
     state.archivedAt ? `   已归档: round ${state.archiveRound || '?'} @ ${state.archivedAt}` : null
@@ -133,6 +135,7 @@ function summarize (r) {
       if (d.success === false) head.push('success=false')
       if (d.action) head.push(`action=${d.action}`)
       if (d.nextAgent) head.push(`nextAgent=${d.nextAgent}`)
+      if (Array.isArray(d.batches) && d.batches.length > 0) head.push(`batches=${d.batches.length}`)
       if (d.ok != null) head.push(`ok=${d.ok}`)
       if (d.error) head.push(`error=${String(d.error).slice(0, 80)}`)
       break

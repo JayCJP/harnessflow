@@ -24,7 +24,7 @@ Harness Marketplace —— 一个 **AI 编程助手的插件市场仓库**（同
 **轻脚本底线护栏 + Markdown 规则驱动。**
 
 - `scripts/commands/harness.js` 是**工作流唯一 CLI 入口**（统一提供 `start` / `resume` / `refresh-input` / `status` / `end` / `next` / `advance` / `rollback` / `fix-loop` / `confirm` / `amend-scope` / `archive` / `restore` / `list` / `archive-status`）
-- `scripts/hooks/guard.js` 是**统一写保护守卫**：保护 `e2e-state.json` / `.active-story`、禁止手写 `open-questions.json` 的 `confirmation`、非 Phase 2 禁写 `src/`（覆盖文件工具与 Bash 通道）、按 Phase 锁定核心契约文件
+- `scripts/hooks/guard.js` 是**统一写保护守卫**：保护 `e2e-state.json` / `.active-story`（及建流后的 `story-info.json`）、禁止手写 `open-questions.json` 的 `confirmation`、非 Phase 2 禁写 `src/`（覆盖文件工具与 Bash 通道）、按 Phase 锁定核心契约文件
 - `scripts/lib/contracts.js` + `scripts/services/policy.js` 用**原生 JS 底线校验**约束产出物（允许额外字段，只校验下游强依赖字段与交叉引用）
 - `scripts/lib/paths.js` **只允许依赖 node 内建 fs/path**，不得 require 仓库内其他模块（断掉 story-state / debug-log 的循环依赖）
 - **事后审计优于事前硬拦**：Phase 2→3 用 git 实际变更比对 `task-dag.json` 的 `files[]`，范围外改动落 `scope-amendments.json` 交 Phase 3 核对，确认必需后用 `harness.js amend-scope` 补齐声明。
@@ -92,7 +92,7 @@ npm run version:sync            # 不升版本，以主清单为准修复遗漏�
 
 ## 状态文件纪律（铁律）
 
-- 🚫 **不手改** `.codebuddy/plans/<storyId>/e2e-state.json` / `.active-story` —— 全部由 `harness.js` 维护，`guard.js` 会拦截
+- 🚫 **不手改** `.codebuddy/plans/<storyId>/e2e-state.json` / `.active-story`（以及建流后的 `story-info.json`）—— 全部由 `harness.js` 维护，`guard.js` 会拦截
 - 🚫 **Phase ≠ 2 时不编辑 `src/`** —— `guard.js` 直接拒绝（文件工具 + Bash 通道）
 - 🚫 **不直接向 `open-questions.json` 手写 `confirmation`** —— 必须由 `harness.js confirm` 在用户答复后写入
 - `.codebuddy/` 被 gitignore，是运行时状态目录，不入库

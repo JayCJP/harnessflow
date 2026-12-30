@@ -11,7 +11,6 @@ const { PLANS_DIR, getStoryDir } = require('./paths')
 
 const ARTIFACT = {
   // ── 契约 JSON ──
-  STORY_INPUT: 'story-input.json',
   ACCEPTANCE_CRITERIA: 'acceptance-criteria.json',
   OPEN_QUESTIONS: 'open-questions.json',
   TASK_DAG_JSON: 'task-dag.json',
@@ -27,10 +26,10 @@ const ARTIFACT = {
   PROTOTYPE_ANALYSIS: 'prototype-analysis.md',
   TASK_DAG_DOC: 'task-dag.md',
 
-  // ── 状态与元数据（仅授权脚本可写）──
+  // ── 状态与元数据（不参与归档的持久化档案 vs 跟随归档的运行时状态）──
+  STORY_INFO: 'story-info.json',
   E2E_STATE: 'e2e-state.json',
   REPOS: 'repos.json',
-  STORY_INFO: 'story-info.json',
   SCOPE_AMENDMENTS: 'scope-amendments.json',
 
   // ── 调试日志（载荷层，保留）──

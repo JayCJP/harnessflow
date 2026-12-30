@@ -119,8 +119,8 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
   先执行 `node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" next {{STORY_ID}}` 查当前状态：
   - 若返回 `terminal` → 按第 4 步终态处理（不自动重开，不手改文件）。
   - 若当前在 Phase 0（未推进或已暂停在 Phase 0）：不手改 bug-list.json（它是 Phase 0→1 门控依据），
-    把「待处理集合」的 bugId 列表与判定结论追加写进 {{PLANS_DIR}}/{{STORY_ID}}/story-input.json 的
-    sources.text 字段，再按 /start 入口 B 继续推进，由 Phase 0 需求分析师重新拉 TAPD 更新清单。
+    执行 `node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" refresh-input {{STORY_ID}} --append-text "<待处理集合 bugId 与判定结论>"`
+    将新发现追加写入 `story-info.json` 的 `sources.text`，再按 /start 入口 B 继续推进，由 Phase 0 需求分析师重新拉 TAPD 更新清单。
   - 若当前已在 Phase 1~4：直接按 /start 入口 B 推进现有工作流，并在本轮报告中列出新增待处理缺陷，
     待本轮完结归档后下一轮纳入处理（不强行 rollback）。
 

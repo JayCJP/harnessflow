@@ -54,20 +54,18 @@ Phase 0（需求分析师，单一上下文内完成两件事）
        Phase 1 任务规划 → Phase 2 开发（自行设计修复）→ ...
 ```
 
-- **调用方是需求分析师，不是主 Agent**。主 Agent 只把用户消息里的参数搬进 `story-input.json` 就结束职责，不加载本 skill、不做任何分析。
+- **调用方是需求分析师，不是主 Agent**。主 Agent 只把用户消息里的参数搬进 `story-info.json` 就结束职责，不加载本 skill、不做任何分析。
 - 这样「分析」全程发生在需求分析师的上下文内：拉取 TAPD 原始数据、代码定位的中间推理都不会因跨 Agent 传递而丢失。
 - 报告落在 Story 目录后，`prompt-builder.js` 的 `readStoryContext()` 会自动把它注入 Phase 0~1 的 prompt，无需任何人手动转述。
 
 ## 触发条件
 
-- 需求分析师在 Phase 0 发现 `story-input.json` 的 `mode` 为 `fixbugs` → 自行加载本 skill
+- 需求分析师在 Phase 0 发现 `story-info.json`（或 `e2e-state.json`）的 `mode` 为 `fixbugs` → 自行加载本 skill
 - 用户直接提供 TAPD 需求/缺陷链接 + 处理人
 - 用户提到"分析 TAPD bugs"、"拉取 TAPD 缺陷"、"生成 Bug 报告"
 
 > **所有参数（workspace_id、处理人、storyId 等）必须动态提取，禁止硬编码。**
-> 参数来源优先级：`.codebuddy/plans/<storyId>/story-input.json` 的 `sources` →
-> 缺失时回退同目录 `story-info.json`（Story 身份卡）的 `sources`（复用归档 Story 跑 fixbugs 时，
-> 身份卡保存着原需求的 tapd 三要素）→ 都没有才回退到当前用户消息。只补缺、不覆盖。
+> 参数来源优先级：`.codebuddy/plans/<storyId>/story-info.json` 的 `sources`（同 Story 归档复跑时脚本已自动继承上一轮三要素）→ 没有才回退到当前用户消息。只补缺、不覆盖。
 
 ## 核心约束
 
@@ -75,7 +73,7 @@ Phase 0（需求分析师，单一上下文内完成两件事）
 2. **只分析，不修代码** — 产出报告后即结束，不进入代码修改
 3. **产出到 Story 目录** — 必须写入 `${CODEBUDDY_PROJECT_DIR}/.codebuddy/plans/<storyId>/` 目录
 4. **真实数据** — 所有字段来自 TAPD API 返回值或代码定义，禁止编造
-5. **动态参数** — 从 `story-input.json` 或用户消息提取，禁止写死默认值
+5. **动态参数** — 从 `story-info.json` 或用户消息提取，禁止写死默认值
 
 ---
 
@@ -83,18 +81,16 @@ Phase 0（需求分析师，单一上下文内完成两件事）
 
 ### Step 1：提取参数
 
-**优先读取 `story-input.json`**（需求分析师在 Phase 0 的 prompt 中已获得其内容）：
+**优先读取 `story-info.json`**（需求分析师在 Phase 0 的 prompt 中已获得其路径）：
 
 ```bash
 STORY_DIR=${CODEBUDDY_PROJECT_DIR}/.codebuddy/plans/<storyId>
-cat ${STORY_DIR}/story-input.json
-# story-input.json 缺 tapd 参数时回读身份卡：
 cat ${STORY_DIR}/story-info.json
 ```
 
-**参数来源优先级**：先读 `story-input.json` 的 `sources`；缺字段时从 `story-info.json` 的 `sources` 补缺（只补缺、不覆盖，用户显式给的值优先）；两处都没有才回退到下方「回退提取方式」。
+**参数来源优先级**：先读 `story-info.json` 的 `sources`（复跑已由脚本自动合并继承上一轮参数）；没有才回退到下方「回退提取方式」。
 
-| 参数 | 必填 | story-input.json 字段 | 回退提取方式（无该文件时） |
+| 参数 | 必填 | story-info.json 字段 | 回退提取方式（无该文件时） |
 |------|------|----------------------|--------------------------|
 | `workspace_id` | ✅ | `sources.workspaceId` | 正则 `tapd_fe/(\d+)/` 从 TAPD 链接提取 |
 | 处理人 | ✅ | `sources.owner` | "处理人: XXX"、"负责人: XXX"、"指派给 XXX" |

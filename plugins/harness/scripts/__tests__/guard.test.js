@@ -58,12 +58,15 @@ const storyId = 'G-1'
 const storyDir = sandbox.storyDir(storyId)
 fs.mkdirSync(storyDir, { recursive: true })
 const statePath = path.join(storyDir, 'e2e-state.json')
+const storyInfoPath = path.join(storyDir, 'story-info.json')
 const pointerPath = path.join(sandbox.root, '.codebuddy', 'plans', '.active-story')
 const srcFile = path.join(sandbox.root, 'src', 'App.vue')
 
 // ── 1. 状态文件与激活指针保护 ──
 section('1. 状态文件与激活指针写保护（含 Bash 注释绕过防御）')
 
+ok('建流前（无 e2e-state.json）Write story-info.json -> ALLOW',
+  runGuard({ tool_name: 'Write', tool_input: { file_path: storyInfoPath, content: '{"mode":"run","sources":{}}' } }).status === 0)
 ok('Write e2e-state.json -> DENY (exit 2)',
   runGuard({ tool_name: 'Write', tool_input: { file_path: statePath, content: '{}' } }).status === 2)
 ok('Write .active-story -> DENY',
@@ -88,13 +91,19 @@ ok('Write open-questions.json 含 confirmation -> DENY',
 ok('Bash 调 harness.js confirm -> ALLOW',
   runGuard({ tool_name: 'Bash', tool_input: { command: `node "${HARNESS_JS}" confirm ${storyId} --qid Q-1 --accept` } }).status === 0)
 
-// ── 3. 历史 running 残留不锁 src/（无 .active-story） ──
-section('3. 历史 running 残留升级兼容（无 .active-story 时不锁 src/）')
+// ── 3. 历史 running 残留不锁 src/（无 .active-story）+ 建流后锁 story-info.json ──
+section('3. 历史 running 残留升级兼容 + 建流后锁定 story-info.json')
 
 writeStateFile(storyId, { storyId, phase: 0, status: 'running' })
 clearActiveStory()
 ok('无 .active-story 时即使存在 running e2e-state.json 也放行 src/',
   runGuard({ tool_name: 'Write', tool_input: { file_path: srcFile, content: 'x' } }).status === 0)
+ok('建流后（存在未终态 e2e-state.json）Write story-info.json -> DENY',
+  runGuard({ tool_name: 'Write', tool_input: { file_path: storyInfoPath, content: '{}' } }).status === 2)
+ok('建流后 Bash 重定向写 story-info.json -> DENY',
+  runGuard({ tool_name: 'Bash', tool_input: { command: `echo '{}' > "${storyInfoPath}"` } }).status === 2)
+ok('建流后 Bash 调 harness.js refresh-input -> ALLOW',
+  runGuard({ tool_name: 'Bash', tool_input: { command: `node "${HARNESS_JS}" refresh-input ${storyId} --append-text "x"` } }).status === 0)
 
 // ── 4. 激活后按 Phase 拦截 src/（文件工具 + Bash + Windows + 多仓） ──
 section('4. 激活后非 Phase 2 禁写 src/，Phase 2 放行')

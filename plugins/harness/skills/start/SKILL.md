@@ -2,7 +2,7 @@
 name: start
 description: >
   Start — Harness 5 Phase 工作流编排器（需求分析 → 任务规划 → 代码开发 → 代码审查 → 交付收尾）。
-  支持两条入口：新建工作流（判 run/fixbugs 模式、写 story-input.json、启动）与继续/恢复已有 Story（三步循环推进，含 paused 恢复）。
+  支持两条入口：新建工作流（判 run/fixbugs 模式、写 story-info.json、启动）与继续/恢复已有 Story（三步循环推进，含 paused 恢复）。
   触发：做个需求、开发功能、修 bug、处理 TAPD 缺陷、继续/恢复某个 Story，或调用 /start。
 ---
 
@@ -30,10 +30,10 @@ description: >
    - 有新增能力载体（原型 / Figma / PRD / 新增功能）→ `run`
    - 信号混杂时建议拆成两个 Story；拿不准时问一次，兜底选 `run`（避免静默关闭 Figma/功能点门控）。
    - 紧急热修复无需分析/规划时，可走 `--bypass` 直入 Phase 2（详见 `references/启动入口.md`）。
-2. **定 `storyId` 并写 `.codebuddy/plans/<storyId>/story-input.json`**（字段与样例见 `references/启动入口.md`）：只搬运原始参数，分析留给 Phase 0。
+2. **定 `storyId` 并写 `.codebuddy/plans/<storyId>/story-info.json`**（字段与样例见 `references/启动入口.md`）：只搬运原始参数，分析留给 Phase 0。
 3. **建流并激活锁**：
    ```bash
-   node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" start <storyId> "<标题>" --input=".codebuddy/plans/<storyId>/story-input.json"
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" start <storyId> "<标题>"
    ```
    - 若返回 `rejected: "already_active"`，先告知用户当前活跃 Story，由用户决定继续旧 Story 或先 `/end` 解锁。
    - **完成标准**：返回 `ok: true` 且拿到 `nextCommand` → 立即进入**入口 B**。
@@ -49,8 +49,8 @@ Step 1: 执行 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" next <st
 Step 2: 按 status 四态互斥分支执行
 
   ┌ ready     → 若 readyToAdvance=true: 直接执行 advanceCommand，回 Step 1
-  │             否则: Spawn nextAgent，原样注入 agentPrompt
-  │                  （Phase 2 若含 batches[]，逐 batch 串行 Spawn 对应 agentPrompt）
+  │             否则: 若含非空 batches[]，忽略为 null 的顶层 agentPrompt，逐 batch 串行 Spawn 对应 agentPrompt；
+  │                  否则 Spawn nextAgent，原样注入顶层 agentPrompt
   ├ fix_loop  → 执行 recovery.command（harness.js fix-loop <storyId>），
   │              用其返回的 spawnPrompt Spawn frontend-developer 修复
   ├ blocked   → 按 recovery.type 处理:
@@ -92,7 +92,7 @@ Step 3: 子 Agent 汇报完成后按 Phase 分流推进
 
 | 触发场景 | 读取文件 |
 |---|---|
-| 写 `story-input.json` / 用 `--bypass` 热修复 / 补填 `refresh-input` | `references/启动入口.md` |
+| 写 `story-info.json` / 用 `--bypass` 热修复 / 补填 `refresh-input` | `references/启动入口.md` |
 | 门控报错、`guard.js` 拦截、需要 `rollback` / `amend-scope` / `debug-replay` | `references/错误恢复.md` |
 | 需要查看 `status` / `resume` / `end` / `archive` / `restore` 完整用法 | `references/工作流生命周期.md` |
 | 需要核对某 Phase 的产出物与出门门控细则 | `references/phases/README.md`（及 `phases/phase-0.md` ~ `phase-4.md`） |

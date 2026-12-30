@@ -5,9 +5,9 @@
  * 只组装脚本独有的动态事实:
  *   - Story ID / Phase / mode / 产出目录绝对路径
  *   - 上一阶段门控告警（state.lastWarnings）与契约文件路径列表
- *   - story-input / story-info 缺参回退 / *bug分析报告.md 发现
+ *   - story-info 输入源档案 / *bug分析报告.md 发现
  *   - 多仓目录与 graphify-out/graph.json 实测状态
- *   - Phase 2 多 batch 并发切片与 fix-loop 窄上下文
+ *   - Phase 2 多 batch 并发切片、fix-loop 窄上下文与 Phase 2/3/fix-loop 用户裁决注入
  *   - Phase 3 范围外改动清单（scope-amendments.json）与修复回路复查上下文
  *   - Phase 2/3 项目技术栈与编码规范摘要（kb-profile）
  *
@@ -23,7 +23,6 @@ const { PHASE_ARTIFACTS, getPhaseName, getPhaseAgent } = require('../lib/phases'
 const { loadRepos } = require('../lib/repos')
 const { readStateFile, readStoryInfo, getMaxFixRounds } = require('../lib/story-state')
 const {
-  readStoryInput,
   getStoryMode,
   detectFigmaSource,
   hasFigmaDesign,
@@ -118,32 +117,23 @@ function buildTaskPlannerFigmaInstruction (storyId) {
   ]
 }
 
-function buildStoryInputSection (storyId, targetPhase) {
+function buildStoryInfoSection (storyId, targetPhase) {
   if (targetPhase !== 0) return ''
-  const input = readStoryInput(storyId)
-  if (!input) return ''
-  const inputPath = toPosix(path.join(getStoryDir(storyId), ARTIFACT.STORY_INPUT))
-  if (input._parseError) {
-    return `## 本 Story 原始输入\n⚠️ story-input.json 解析失败: ${input._parseError}，请检查 \`${inputPath}\`\n`
+  const info = readStoryInfo(storyId)
+  if (!info) return ''
+  const infoPath = toPosix(path.join(getStoryDir(storyId), ARTIFACT.STORY_INFO))
+  if (info._parseError) {
+    return `## 本 Story 信息档案\n⚠️ story-info.json 解析失败: ${info._parseError}，请检查 \`${infoPath}\`\n`
   }
 
-  const mode = input.mode === 'fixbugs' ? 'fixbugs' : 'run'
-  const inputSources = input.sources || {}
+  const mode = getStoryMode(storyId)
   const lines = [
-    '## 本 Story 原始输入',
-    `- 请读取 \`${inputPath}\` 获取完整参数（不内联全文）。`,
+    '## 本 Story 信息档案',
+    `- 请读取 \`${infoPath}\` 获取完整输入源与参数（不内联全文）。`,
     `- **模式**: \`${mode}\``
   ]
 
   if (mode === 'fixbugs') {
-    const info = readStoryInfo(storyId)
-    if (info && !info._parseError && info.sources) {
-      const missingKeys = ['tapdUrl', 'workspaceId', 'storyIdInTapd'].filter(k => !inputSources[k] && info.sources[k])
-      if (missingKeys.length > 0) {
-        const infoPath = toPosix(path.join(getStoryDir(storyId), ARTIFACT.STORY_INFO))
-        lines.push(`- **缺参回退**: \`${missingKeys.join(' / ')}\` 为空，可从身份卡 \`${infoPath}\` 的 \`sources\` 补全。`)
-      }
-    }
     lines.push(
       '- 请自行 `use_skill("tapd-bug-analyzer")` 拉取并分析缺陷，产出 `{需求标题}_bug分析报告.md` 与 `bug-list.json`（只记事实，不写修复方案）。',
       '- 若 TAPD 查询 0 条命中：写 `bug-list.json` 为 `{"bugs": []}` 并说明查询条件，工作流会自动收尾，不要编造缺陷。'
@@ -277,6 +267,8 @@ function buildRepoSearchEntries (storyId, targetPhase) {
 function buildFixLoopSpawnPrompt (opts) {
   const { storyId, round, maxRounds, issues, affectedFiles } = opts
   const fixRequestPath = toPosix(path.join(getStoryDir(storyId), ARTIFACT.FIX_REQUEST))
+  const decisionsLines = buildConfirmedDecisionsSection(storyId, 2)
+  const decisionsSection = decisionsLines.length > 0 ? `${decisionsLines.join('\n')}\n` : ''
   const profileLines = buildProjectProfileSection(storyId, 2)
   const profileSection = profileLines.length > 0
     ? ['## 项目技术栈与编码规范（知识库摘要）', '', ...profileLines, ''].join('\n')
@@ -297,6 +289,7 @@ function buildFixLoopSpawnPrompt (opts) {
     '### 受影响文件',
     affectedFiles.length > 0 ? affectedFiles.map(f => `- \`${f}\``).join('\n') : '- 见 fix-request.json',
     '',
+    decisionsSection,
     profileSection,
     '### 约束',
     `- 完整请求: \`${fixRequestPath}\``,
@@ -306,25 +299,66 @@ function buildFixLoopSpawnPrompt (opts) {
   ].join('\n')
 }
 
+const DECISION_QUESTION_MAX = 110
+const DECISION_ANSWER_MAX = 400
+const DECISION_TOTAL_BUDGET = 1600
+const DECISION_OVER_BUDGET_ANSWER_MAX = 120
+
+function truncateInline (text, maxLen) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLen) return { text: clean, truncated: false }
+  return { text: `${clean.slice(0, maxLen)}…`, truncated: true }
+}
+
 function buildConfirmedDecisionsSection (storyId, targetPhase) {
-  if (targetPhase !== 2) return []
+  if (![2, 3].includes(targetPhase)) return []
   const oq = checkOpenQuestions(storyId)
   if (!oq.exists) return []
-  const confirmed = [...oq.confirmed, ...oq.confirmedInformal]
-  if (confirmed.length === 0) return []
-
-  const truncate = s => {
-    const clean = String(s || '').replace(/\s+/g, ' ').trim()
-    return clean.length > 160 ? `${clean.slice(0, 160)}…` : clean
-  }
-
-  return [
-    '## ⚖️ 用户已确认裁决（开发以用户裁决为准，冲突时优先于 AC）',
-    '',
-    ...confirmed.map(q => `- **${q.id}** ${truncate(q.question)} → **裁决**：${truncate(q.confirmation && q.confirmation.answer)}`),
-    '- 完整裁决原文见 `requirement-analysis.md` 末尾与 `open-questions.json`。',
-    ''
+  const entries = [
+    ...[...oq.confirmed, ...oq.confirmedInformal].map(q => ({
+      q,
+      label: '裁决',
+      text: q.confirmation && q.confirmation.answer
+    })),
+    ...(oq.assumedProposal || []).map(q => ({
+      q,
+      label: '默认建议稿（非阻塞，未经用户单独确认）',
+      text: q.resolution
+    }))
   ]
+  if (entries.length === 0) return []
+
+  let usedChars = 0
+  let anyTruncated = false
+  const items = entries.map(({ q, label, text }) => {
+    const qRes = truncateInline(q.question, DECISION_QUESTION_MAX)
+    const remaining = DECISION_TOTAL_BUDGET - usedChars - qRes.text.length
+    const answerLimit = remaining >= DECISION_ANSWER_MAX
+      ? DECISION_ANSWER_MAX
+      : Math.max(DECISION_OVER_BUDGET_ANSWER_MAX, remaining)
+    const aRes = truncateInline(text, answerLimit)
+    if (qRes.truncated || aRes.truncated) anyTruncated = true
+    const line = `- **${q.id}** ${qRes.text} → **${label}**：${aRes.text}`
+    usedChars += line.length
+    return line
+  })
+
+  const hasAssumed = oq.assumedProposal && oq.assumedProposal.length > 0
+  const heading = targetPhase === 3
+    ? `## ⚖️ 用户已确认裁决与默认建议稿（核对 AC 与实现时以用户裁决为准${hasAssumed ? '，非阻塞项按默认建议稿验收' : ''}；违背时按 BLOCKER「AC 与用户裁决冲突」处理）`
+    : `## ⚖️ 用户已确认裁决与默认建议稿（开发以用户裁决为准，冲突时优先于 AC${hasAssumed ? '；标注默认建议稿的项按建议稿实现' : ''}）`
+
+  const lines = [heading, '', ...items]
+  if (anyTruncated) {
+    const storyDir = getStoryDir(storyId)
+    const reqPath = path.join(storyDir, ARTIFACT.REQUIREMENT_ANALYSIS)
+    const sourceLine = fs.existsSync(reqPath)
+      ? `- 完整裁决原文见 \`${toPosix(reqPath)}\` 末尾「用户裁决与默认采纳建议稿」小节。`
+      : `- 完整裁决原文见 \`${toPosix(path.join(storyDir, ARTIFACT.OPEN_QUESTIONS))}\`。`
+    lines.push(sourceLine)
+  }
+  lines.push('')
+  return lines
 }
 
 function runGitReadOnly (repoRoot, cmd) {
@@ -446,7 +480,7 @@ function buildAgentPrompt (opts) {
 
   const contractFilesToLoad = getContractFiles(storyId, targetPhase, state)
   const storyContext = incremental ? [] : readStoryContext(storyId, targetPhase)
-  const storyInputSection = buildStoryInputSection(storyId, targetPhase)
+  const storyInfoSection = buildStoryInfoSection(storyId, targetPhase)
   const storyMode = getStoryMode(storyId)
   const figmaDesignSpec = incremental ? [] : readFigmaDesignSpec(storyId, targetPhase)
   const figmaAlignInstruction = buildFigmaAlignInstruction(storyId, targetPhase)
@@ -519,7 +553,7 @@ function buildAgentPrompt (opts) {
     '',
     reworkSection,
     prevWarningsSection,
-    storyInputSection,
+    storyInfoSection,
     storyContext.length > 0 ? `## Story 背景资料\n${storyContext.join('\n')}\n` : '',
     taskPlannerFigmaInstruction.join('\n'),
     figmaAlignInstruction.join('\n'),
@@ -536,7 +570,7 @@ function buildAgentPrompt (opts) {
       ? `## 产出要求\n${expectedDescriptions.map(d => `- ${d}`).join('\n')}\n产出目录: \`${toPosix(getStoryDir(storyId))}\`\n`
       : '',
     (targetPhase === 0)
-      ? '## ⚠️ Phase 0 契约字段提醒\n- `acceptance-criteria.json`: 顶层 `criteria[]` 每项必填 `id` + `description`；`run` 模式必须另有非空 `featurePoints[]`，每项使用字段 `coverage`（`"covered"` 附有效 `acIds`，或 `"deferred"` 附 `deferredReason`，**勿写 `status`**）。\n- `open-questions.json`: 每条待确认项必须写 `resolution` 建议稿，**禁止自行填写 `confirmation` 字段**（guard.js 会拦截，须由用户确认后经 `harness.js confirm` 落账）。\n'
+      ? '## ⚠️ Phase 0 契约字段提醒\n- `acceptance-criteria.json`: 顶层 `criteria[]` 每项必填 `id` + `description`；`run` 模式必须另有非空 `featurePoints[]`，每项使用字段 `coverage`（`"covered"` 附有效 `acIds`，或 `"deferred"` 附 `deferredReason`，**勿写 `status`**）。\n- `open-questions.json`: 每条必须写 `resolution` 建议稿，**禁止自行填写 `confirmation` 字段**。`blocking` 默认（或 `true`）为阻塞项，须用户确认后经 `harness.js confirm` 落账才能推进；仅可自行动手按建议稿推进的非关键项显式标 `blocking: false`（门控不卡，下游按建议稿实现）。\n'
       : '',
     (storyMode === 'fixbugs' && targetPhase === 3)
       ? `## Bug 回写说明（fixbugs）\n验收通过后读取 \`${toPosix(path.join(getStoryDir(storyId), ARTIFACT.BUG_LIST))}\`，仅对 \`category=frontend\` 条目通过 \`tapd-writeback.js\` 生成评论并 \`--record\` 落账。\n`

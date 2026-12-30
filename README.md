@@ -128,13 +128,11 @@
 /start STORY-001 "1v1客服等级分配模式"
 ```
 
-在 `.codebuddy/plans/STORY-001/story-input.json` 写原始输入：
+在 `.codebuddy/plans/STORY-001/story-info.json` 写静态输入档案：
 
 ```json
 {
   "mode": "run",
-  "storyId": "STORY-001",
-  "title": "1v1客服等级分配模式",
   "sources": {
     "prototypeUrls": ["https://proto.example.com/xxx"],
     "figmaUrls": ["https://www.figma.com/design/AbC123/订单中心?node-id=12-345"],
@@ -144,9 +142,11 @@
 }
 ```
 
-回填判定（**必做**，否则原型/Figma 门控不生效）：
+启动（或建流后修改 `sources` 则执行 `refresh-input`）：
 
 ```bash
+node <插件安装路径>/plugins/harness/scripts/commands/harness.js start STORY-001 "1v1客服等级分配模式"
+# 建流后补充链接/说明：
 node <插件安装路径>/plugins/harness/scripts/commands/harness.js refresh-input STORY-001
 ```
 
@@ -199,8 +199,8 @@ node <插件安装路径>/plugins/harness/scripts/commands/harness.js refresh-in
 
 ### 工作流初始化
 
-- `/start` 后必须写 `story-input.json` 并通过 `--input` 启动（建流后修改则执行 `harness.js refresh-input <storyId>`）；漏掉会导致纯文字需求被卡「必须产出原型分析」或 Figma 门控不触发
-- `story-input.json` 只搬运参数、不做分析，分析归 Phase 0
+- `/start` 前需先写 `.codebuddy/plans/<storyId>/story-info.json` 再调用 `harness.js start <storyId> "<标题>"`（建流后补充参数则执行 `harness.js refresh-input <storyId>`）；漏掉会导致纯文字需求被卡「必须产出原型分析」或 Figma 门控不触发
+- `story-info.json` 统一承载静态身份、输入源 `sources` 与归档轮次历史（不参与归档），运行时状态由 `e2e-state.json` 独立记录（跟随归档），分析归 Phase 0
 
 ### 模式选择与建流
 

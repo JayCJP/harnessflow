@@ -3,7 +3,7 @@
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" start [storyId] [title] [--mode=run|fixbugs] [--input <file>] [--bypass] [--figma]
 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" resume <storyId>
-node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" refresh-input <storyId> [--figma]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" refresh-input <storyId> [--figma] [--mode=run|fixbugs] [--input <file>] [--append-text "<text>"]
 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" status
 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" end
 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" next <storyId>

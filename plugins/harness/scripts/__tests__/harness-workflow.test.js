@@ -38,8 +38,8 @@ function runCli (args) {
   return { status: r.status, json, stdout: r.stdout, stderr: r.stderr }
 }
 
-// ── 1. start --input 强校验 ──
-section('1. start --input 原生底线校验（fail-closed）')
+// ── 1. start --input / 预置 story-info.json 强校验 ──
+section('1. start --input / 预置 story-info.json 原生底线校验（fail-closed）')
 
 const badInput1 = path.join(sandbox.root, 'bad-typo.json')
 fs.writeFileSync(badInput1, JSON.stringify({ mode: 'run', sources: { figmaUrl: 'https://figma.com/x' } }))
@@ -56,6 +56,13 @@ fs.writeFileSync(conflictInput, JSON.stringify({ mode: 'fixbugs', sources: {} })
 ok('CLI --mode 与文件 mode 冲突 -> exit 1',
   runCli(['start', 'S-BAD3', '测试', '--mode=run', '--input', conflictInput]).status === 1)
 
+// 预置 story-info.json（无 --input）校验与直接建流
+const preBadDir = sandbox.storyDir('S-PREBAD')
+fs.mkdirSync(preBadDir, { recursive: true })
+fs.writeFileSync(path.join(preBadDir, 'story-info.json'), JSON.stringify({ mode: 'run', sources: { prototypeUrl: 'https://modao.cc/x' } }))
+ok('预置 story-info.json 拼写错误 -> exit 1 且不写 e2e-state.json',
+  runCli(['start', 'S-PREBAD', '预置错误']).status === 1 && !readStateFile('S-PREBAD'))
+
 // ── 2. 完整 0 → 1 → 2 → 3 → 4 → 5 端到端链路 ──
 section('2. run 模式 5-Phase 全链路流转')
 
@@ -71,10 +78,24 @@ fs.writeFileSync(goodInput, JSON.stringify({
 
 const s1 = runCli(['start', 'S-RUN', '订单导出', '--input', goodInput])
 ok('start --input 成功 (exit 0)', s1.status === 0 && s1.json.ok)
+ok('合并后只生成 story-info.json，不再生成 story-input.json',
+  fs.existsSync(path.join(sandbox.storyDir('S-RUN'), 'story-info.json')) &&
+  !fs.existsSync(path.join(sandbox.storyDir('S-RUN'), 'story-input.json')))
+const s1Info = readStoryInfo('S-RUN')
+const s1State = readStateFile('S-RUN')
+ok('story-info.json 与 e2e-state.json 职责无重叠（不存 status/repos/initialPhase，保留 sources.text）',
+  s1Info && s1Info.version === 2 && s1Info.status === undefined && s1Info.repos === undefined && s1Info.initialPhase === undefined &&
+  s1Info.sources?.text === '订单列表导出' &&
+  s1State && s1State.round === 1 && s1State.title === undefined && s1State.sources === undefined)
 ok('hasFigmaDesign 自动推导为 true，仅 Figma 时 prototypeRequired=false',
   s1.json.hasFigmaDesign === true && s1.json.prototypeRequired === false)
 ok('.active-story 已写入指向 S-RUN', readActiveStory()?.storyId === 'S-RUN')
 ok('单例锁拦截第二个 start', runCli(['start', 'S-DUP', '另一个']).status === 1)
+
+// 测试 refresh-input --append-text
+const refRes = runCli(['refresh-input', 'S-RUN', '--append-text', '追加导出字段要求'])
+ok('refresh-input --append-text 更新 story-info.json.sources.text',
+  refRes.status === 0 && readStoryInfo('S-RUN')?.sources?.text === '订单列表导出\n追加导出字段要求')
 
 const dir = sandbox.storyDir('S-RUN')
 
@@ -85,23 +106,42 @@ fs.writeFileSync(path.join(dir, 'acceptance-criteria.json'), JSON.stringify({
   criteria: [{ id: 'AC-1', description: '点击导出下载 CSV', extraNote: '允许额外字段' }]
 }, null, 2))
 fs.writeFileSync(path.join(dir, 'open-questions.json'), JSON.stringify({
-  questions: [{ id: 'Q-1', question: '导出上限条数？', blocking: true, resolution: '最多 5000 条' }]
+  questions: [
+    { id: 'Q-1', question: '导出上限条数？', blocking: true, resolution: '最多 5000 条' },
+    { id: 'Q-2', question: '空态文案用哪句？', blocking: false, resolution: '暂无导出记录' },
+    { id: 'Q-3', question: '非阻塞但缺建议稿？', blocking: false, resolution: '' }
+  ]
 }, null, 2))
 
 const next0Blocked = harness.nextStep('S-RUN')
-ok('Phase 0 存在未确认问题 -> next 返回 blocked', next0Blocked.status === 'blocked' && next0Blocked.recovery.type === 'user_confirmation_required')
+ok('Phase 0 存在未确认阻塞问题 -> next 返回 blocked', next0Blocked.status === 'blocked' && next0Blocked.recovery.type === 'user_confirmation_required')
+ok('阻塞门控只列阻塞项，不含 blocking:false 项',
+  next0Blocked.recovery.description.includes('Q-1') && !next0Blocked.recovery.description.includes('Q-2'))
+ok('blocking:false 但缺 resolution 建议稿仍卡门控（noProposal）',
+  fs.readFileSync(path.join(dir, 'open-questions.json'), 'utf-8').length > 0 &&
+  require(path.join(SCRIPTS_DIR, 'lib/contracts')).checkOpenQuestions('S-RUN').noProposal.map(q => q.id).join(',') === 'Q-3')
 ok('未确认时 advance 0→1 被门控拦截', harness.advancePhase('S-RUN', 1).exitCode === 1)
 
+const conf3 = harness.confirmQuestion('S-RUN', { qid: 'Q-3', answer: '用默认提示' })
+ok('非阻塞缺建议稿可经 confirm 显式补答复后解除', conf3.ok && !conf3.pending.includes('Q-3'))
+
 const conf = harness.confirmQuestion('S-RUN', { qid: 'Q-1', answer: '最多 10000 条' })
-ok('confirm 落账成功且 pending 为空', conf.ok && conf.pending.length === 0)
+ok('confirm 落账成功且 pending 为空（blocking:false 有建议稿的 Q-2 不计入 pending）',
+  conf.ok && conf.pending.length === 0)
+
+const oqAfterConf = JSON.parse(fs.readFileSync(path.join(dir, 'open-questions.json'), 'utf-8'))
+ok('blocking:false 未确认项不被伪造写入 confirmation',
+  !oqAfterConf.questions.find(q => q.id === 'Q-2').confirmation)
 
 const next0Ready = harness.nextStep('S-RUN')
-ok('确认后 next 返回 readyToAdvance=true', next0Ready.status === 'ready' && next0Ready.readyToAdvance === true)
+ok('确认阻塞项后 next 返回 readyToAdvance=true', next0Ready.status === 'ready' && next0Ready.readyToAdvance === true)
 
 const adv01 = harness.advancePhase('S-RUN', 1)
-ok('advance 0→1 成功', adv01.exitCode === 0 && adv01.output.toPhase === 1)
-ok('用户裁决已自动投影到 requirement-analysis.md',
-  fs.readFileSync(path.join(dir, 'requirement-analysis.md'), 'utf-8').includes('最多 10000 条'))
+ok('advance 0→1 成功（无需 confirm 非阻塞项）', adv01.exitCode === 0 && adv01.output.toPhase === 1)
+const reqAfter01 = fs.readFileSync(path.join(dir, 'requirement-analysis.md'), 'utf-8')
+ok('用户裁决已自动投影到 requirement-analysis.md', reqAfter01.includes('最多 10000 条'))
+ok('非阻塞建议稿作为「默认采纳建议稿」投影到 requirement-analysis.md',
+  reqAfter01.includes('暂无导出记录') && reqAfter01.includes('默认采纳建议稿'))
 
 // Phase 1：Figma 硬门控 + task-dag + batches
 fs.writeFileSync(path.join(dir, 'task-dag.md'), '# Task DAG\n')
@@ -127,22 +167,32 @@ ok('补齐 frame-inventory 后 advance 1→2 成功', adv12.exitCode === 0)
 
 // Phase 2：多 batch + advance 2→3
 const next2 = harness.nextStep('S-RUN')
-ok('Phase 2 多 batch 时 next 必派发 frontend-developer 且输出 batches(2)（不跳过开发）',
+ok('Phase 2 多 batch 时 next 必派发 frontend-developer，顶层 agentPrompt 置 null 并输出 batches(2)',
   next2.nextAgent === 'frontend-developer' &&
-  typeof next2.agentPrompt === 'string' &&
-  next2.agentPrompt.length > 0 &&
+  next2.agentPrompt === null &&
   !next2.readyToAdvance &&
   Array.isArray(next2.batches) &&
   next2.batches.length === 2)
-ok('Phase 2 prompt 自动内联用户已确认裁决并列 requirement-analysis.md',
-  next2.agentPrompt.includes('用户已确认裁决') &&
-  next2.agentPrompt.includes('最多 10000 条') &&
-  next2.agentPrompt.includes('requirement-analysis.md') &&
-  next2.batches[0].agentPrompt.includes('最多 10000 条'))
+ok('Phase 2 batch prompt 内联用户裁决且未截断时不打印多余回查与 open-questions.json',
+  next2.batches[0].agentPrompt.includes('用户已确认裁决') &&
+  next2.batches[0].agentPrompt.includes('最多 10000 条') &&
+  next2.batches[0].agentPrompt.includes('requirement-analysis.md') &&
+  !next2.batches[0].agentPrompt.includes('完整裁决原文见') &&
+  !next2.batches[0].agentPrompt.includes('open-questions.json'))
+ok('Phase 2 prompt 同时内联非阻塞默认建议稿（标注未经用户单独确认）',
+  next2.batches[0].agentPrompt.includes('暂无导出记录') && next2.batches[0].agentPrompt.includes('默认建议稿'))
 const adv23 = harness.advancePhase('S-RUN', 3)
 ok('advance 2→3 成功', adv23.exitCode === 0)
 
-// Phase 3：BLOCKER -> fix-loop -> fix-verification -> amend-scope -> 通过
+// Phase 3：先验证审查 prompt 注入裁决块 -> BLOCKER -> fix-loop -> fix-verification -> amend-scope -> 通过
+const next3Pre = harness.nextStep('S-RUN')
+ok('Phase 3 prompt 注入审查视角用户已确认裁决块',
+  next3Pre.status === 'ready' &&
+  next3Pre.nextAgent === 'code-reviewer' &&
+  next3Pre.agentPrompt.includes('核对 AC 与实现时以用户裁决为准') &&
+  next3Pre.agentPrompt.includes('最多 10000 条') &&
+  next3Pre.agentPrompt.includes('暂无导出记录'))
+
 fs.writeFileSync(path.join(dir, 'code-review.json'), JSON.stringify({
   issues: [{ id: 'B1', severity: 'BLOCKER', status: 'open', file: 'src/Export.vue', title: '缺少错误处理' }]
 }, null, 2))
@@ -152,6 +202,14 @@ ok('Phase 3 有 open BLOCKER -> next 返回 fix_loop', next3Fix.status === 'fix_
 
 const fl = harness.runFixLoop('S-RUN')
 ok('fix-loop 成功回退 Phase 2 (round 1/2)', fl.exitCode === 0 && fl.output.round === 1 && readStateFile('S-RUN').phase === 2)
+ok('fix-loop spawnPrompt 注入用户已确认裁决',
+  fl.output.spawnPrompt.includes('用户已确认裁决') &&
+  fl.output.spawnPrompt.includes('最多 10000 条'))
+const next2Inc = harness.nextStep('S-RUN')
+ok('fix-loop 增量修复模式下 next 仍返回顶层 agentPrompt 且含裁决',
+  typeof next2Inc.agentPrompt === 'string' &&
+  !next2Inc.batches &&
+  next2Inc.agentPrompt.includes('最多 10000 条'))
 ok('fix-loop 生成 fix-request.json', fs.existsSync(path.join(dir, 'fix-request.json')))
 
 // 修复后回到 Phase 3 并验证 amend-scope
@@ -192,11 +250,27 @@ section('3. archive / restore / 同 storyId 复跑（cron 兼容）')
 
 const arch = harness.archiveStory('S-RUN')
 ok('archive 成功', arch.ok && arch.round === 1)
-ok('归档后 root 保留 story-info.json', readStoryInfo('S-RUN')?.status === 'archived')
+ok('归档后 root 保留 story-info.json 且记录 archiveHistory（不镜像 status）',
+  readStoryInfo('S-RUN')?.archiveHistory?.length === 1 &&
+  readStoryInfo('S-RUN')?.archiveHistory?.[0]?.round === 1 &&
+  readStoryInfo('S-RUN')?.status === undefined)
+ok('归档后 archiveStatus 正确识别为 archived',
+  harness.archiveStatus('S-RUN').archived === true && harness.archiveStatus('S-RUN').status === 'archived')
+ok('归档后 nextStep 返回 terminal/archived（不再误报未创建）',
+  harness.nextStep('S-RUN').status === 'terminal' && harness.nextStep('S-RUN').recovery?.type === 'archived')
 ok('归档后 debug.jsonl 快照已复制到 archive/round-1/', debugLog.read('S-RUN', { round: 1 }).length > 0)
-ok('归档后 list 可查到 round 1', harness.listArchives('S-RUN').rounds.length === 1)
-ok('归档后可用同一 storyId 重新 start（cron 复跑不冲突）',
-  harness.startWorkflow({ storyId: 'S-RUN', title: '第二轮', mode: 'fixbugs' }).ok === true)
+ok('归档后 list 可查到 round 1（含 story-info 标题）',
+  harness.listArchives('S-RUN').rounds.length === 1 && harness.listArchives('S-RUN').rounds[0].title === '订单导出')
+const rerunInput = path.join(sandbox.root, 'rerun-fixbugs.json')
+fs.writeFileSync(rerunInput, JSON.stringify({ mode: 'fixbugs', sources: { owner: 'Alice' } }))
+const s1Rerun = harness.startWorkflow({ storyId: 'S-RUN', title: '第二轮', inputFile: rerunInput })
+ok('归档后可用同一 storyId 重新 start（round=2，刷新 title/mode 并自动合并继承 sources）',
+  s1Rerun.ok === true && s1Rerun.round === 2 &&
+  readStoryInfo('S-RUN')?.title === '第二轮' &&
+  readStoryInfo('S-RUN')?.mode === 'fixbugs' &&
+  readStoryInfo('S-RUN')?.sources?.owner === 'Alice' &&
+  readStoryInfo('S-RUN')?.sources?.terminal === 'PC' &&
+  readStoryInfo('S-RUN')?.archiveHistory?.length === 1)
 harness.endWorkflow()
 
 // ── 4. advance 越界/跳相/倒退 & rollback & --bypass ──
@@ -348,5 +422,63 @@ ok('Phase 4 prompt 注入 Git 分支基线预检（受保护生产分支告警 +
   nextGit4.json.agentPrompt.includes('领先 1 commits / 落后 1 commits') &&
   nextGit4.json.agentPrompt.includes('存在历史分叉'))
 runCliInGitRepo(['end'])
+
+// ── 8. 裁决阈值、总预算截断与单信源回查指向 ──
+section('8. 裁决阈值、总预算截断与单信源回查指向')
+
+const promptBuilder = require(path.join(SCRIPTS_DIR, 'services/prompt-builder'))
+const decDir = sandbox.storyDir('S-DEC')
+fs.mkdirSync(decDir, { recursive: true })
+const answer220 = '甲'.repeat(220) + 'TAIL_END'
+fs.writeFileSync(path.join(decDir, 'e2e-state.json'), JSON.stringify({ storyId: 'S-DEC', phase: 2, status: 'running', mode: 'run' }))
+fs.writeFileSync(path.join(decDir, 'requirement-analysis.md'), '# 需求\n')
+fs.writeFileSync(path.join(decDir, 'open-questions.json'), JSON.stringify({
+  questions: [{
+    id: 'Q-1',
+    question: '短问题标题？',
+    resolution: '建议',
+    confirmation: { answer: answer220, confirmedVia: 'manual', confirmedAt: '2026-12-30T00:00:00.000Z' }
+  }]
+}))
+const decPbMid = promptBuilder.buildAgentPrompt({ storyId: 'S-DEC', targetPhase: 2 })
+ok('220 字 answer（>160 且 <=400）完整保留结尾且不打印回查提示',
+  decPbMid.agentPrompt.includes('TAIL_END') &&
+  !decPbMid.agentPrompt.includes('完整裁决原文见'))
+
+const answer450 = '乙'.repeat(450)
+fs.writeFileSync(path.join(decDir, 'open-questions.json'), JSON.stringify({
+  questions: [{
+    id: 'Q-1',
+    question: '超长裁决问题？',
+    resolution: '建议',
+    confirmation: { answer: answer450, confirmedVia: 'manual', confirmedAt: '2026-12-30T00:00:00.000Z' }
+  }]
+}))
+const decPbLong = promptBuilder.buildAgentPrompt({ storyId: 'S-DEC', targetPhase: 2 })
+ok('超 400 字 answer 触发截断，且仅提示 requirement-analysis.md 绝对路径',
+  decPbLong.agentPrompt.includes('…') &&
+  decPbLong.agentPrompt.includes('完整裁决原文见') &&
+  decPbLong.agentPrompt.includes('requirement-analysis.md') &&
+  !decPbLong.agentPrompt.includes('open-questions.json'))
+
+fs.unlinkSync(path.join(decDir, 'requirement-analysis.md'))
+const decPbFallback = promptBuilder.buildAgentPrompt({ storyId: 'S-DEC', targetPhase: 2 })
+ok('requirement-analysis.md 缺失且发生截断时，兜底指向 open-questions.json',
+  decPbFallback.agentPrompt.includes('完整裁决原文见') &&
+  decPbFallback.agentPrompt.includes('open-questions.json'))
+
+// 恢复 requirement-analysis.md 并验证多条超总预算 1600 字时触发截断
+fs.writeFileSync(path.join(decDir, 'requirement-analysis.md'), '# 需求\n')
+const manyQuestions = Array.from({ length: 6 }, (_, idx) => ({
+  id: `Q-${idx + 1}`,
+  question: `问题 ${idx + 1}`,
+  resolution: '建议',
+  confirmation: { answer: String(idx + 1).repeat(350), confirmedVia: 'manual', confirmedAt: '2026-12-30T00:00:00.000Z' }
+}))
+fs.writeFileSync(path.join(decDir, 'open-questions.json'), JSON.stringify({ questions: manyQuestions }))
+const decPbBudget = promptBuilder.buildAgentPrompt({ storyId: 'S-DEC', targetPhase: 2 })
+ok('多条累计超过 1600 字预算时降级截断并附回查提示',
+  decPbBudget.agentPrompt.includes('完整裁决原文见') &&
+  decPbBudget.agentPrompt.includes('requirement-analysis.md'))
 
 summarize(sandbox)

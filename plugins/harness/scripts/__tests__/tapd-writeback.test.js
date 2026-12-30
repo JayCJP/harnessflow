@@ -163,7 +163,7 @@ const stateMod = require(pathx.join(SCRIPTS_DIR, 'lib/story-state'))
 
 const schedDir = sandbox.storyDir('SCHED-1')
 fsx.mkdirSync(schedDir, { recursive: true })
-fsx.writeFileSync(pathx.join(schedDir, 'story-input.json'), JSON.stringify({
+fsx.writeFileSync(pathx.join(schedDir, 'story-info.json'), JSON.stringify({
   mode: 'fixbugs', sources: { tapdUrl: 'https://x/tapd_fe/1/story/detail/2', workspaceId: '1', owner: 'a' }
 }))
 fsx.writeFileSync(pathx.join(schedDir, 'e2e-state.json'), JSON.stringify({

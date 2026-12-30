@@ -56,13 +56,15 @@ const {
   readActiveStory,
   writeActiveStory,
   clearActiveStory,
-  ensureStoryInfo,
-  refreshStoryInfoSources
+  readStoryInfo,
+  getStoryTitle,
+  upsertStoryInfo,
+  updateStoryInfoSources
 } = require('../lib/story-state')
 const {
   readJsonArtifact,
-  validateStoryInputData,
-  validateStoryInputFile,
+  validateStoryInfoData,
+  validateStoryInfoFile,
   detectFigmaSource,
   isPrototypeRequired,
   checkOpenQuestions,
@@ -71,6 +73,7 @@ const {
 const policy = require('../services/policy')
 const promptBuilder = require('../services/prompt-builder')
 const {
+  listRoundNumbers,
   archiveStory,
   restoreStory,
   listArchives,
@@ -166,10 +169,11 @@ function syncDecisionsToRequirementDoc (storyId) {
   if (!oq.exists) return false
 
   const confirmed = [...oq.confirmed, ...oq.confirmedInformal]
+  const assumed = oq.assumedProposal || []
   let content = fs.readFileSync(reqPath, 'utf-8')
   const re = new RegExp(`${DECISIONS_START}[\\s\\S]*?${DECISIONS_END}\\r?\\n?`, 'g')
 
-  if (confirmed.length === 0) {
+  if (confirmed.length === 0 && assumed.length === 0) {
     if (!re.test(content)) return false
     fs.writeFileSync(reqPath, content.replace(re, '').trimEnd() + '\n', 'utf-8')
     return true
@@ -177,9 +181,10 @@ function syncDecisionsToRequirementDoc (storyId) {
 
   const block = [
     DECISIONS_START,
-    '## 用户已确认裁决（由 harness.js 自动投影，以用户裁决为准）',
+    '## 用户裁决与默认采纳建议稿（由 harness.js 自动投影）',
     '',
-    ...confirmed.map(q => `- **${q.id}** ${q.question} → **裁决**：${q.confirmation.answer}`),
+    ...confirmed.map(q => `- **${q.id}** ${q.question} → **用户裁决**：${q.confirmation.answer}`),
+    ...assumed.map(q => `- **${q.id}** ${q.question} → **默认采纳建议稿（非阻塞，未经用户单独确认）**：${q.resolution.trim()}`),
     DECISIONS_END
   ].join('\n')
 
@@ -197,11 +202,12 @@ function syncDecisionsToRequirementDoc (storyId) {
 function startWorkflow (opts = {}) {
   const { inputFile, bypass = false, hasFigma = false, modeExplicit = false } = opts
   let mode = opts.mode === 'fixbugs' ? 'fixbugs' : 'run'
+  const candidateStoryId = stripStoryPrefix(opts.storyId)
   let parsedInput = null
 
-  // 1. 先做无副作用 --input 校验（fail-closed）
+  // 1. 先做无副作用输入校验（fail-closed）：优先 --input，其次预置的 story-info.json
   if (inputFile) {
-    const check = validateStoryInputFile(inputFile)
+    const check = validateStoryInfoFile(inputFile)
     if (!check.valid) {
       return { ok: false, errors: [`--input 校验失败: ${inputFile}`, ...check.errors] }
     }
@@ -210,10 +216,23 @@ function startWorkflow (opts = {}) {
     if (modeExplicit && mode !== fileMode) {
       return {
         ok: false,
-        errors: [`mode 冲突: --mode=${mode} 与 story-input.json 的 mode="${fileMode}" 不一致`]
+        errors: [`mode 冲突: --mode=${mode} 与输入文件的 mode="${fileMode}" 不一致`]
       }
     }
     mode = fileMode
+  } else if (candidateStoryId) {
+    const existingInfo = readStoryInfo(candidateStoryId)
+    if (existingInfo) {
+      if (existingInfo._parseError) {
+        return { ok: false, errors: [`story-info.json 解析失败: ${existingInfo._parseError}`] }
+      }
+      const check = validateStoryInfoData(existingInfo)
+      if (!check.valid) {
+        return { ok: false, errors: ['story-info.json 校验失败', ...check.errors] }
+      }
+      parsedInput = existingInfo
+      if (!modeExplicit) mode = existingInfo.mode
+    }
   }
 
   // 2. 单例锁检查（.active-story）
@@ -224,15 +243,15 @@ function startWorkflow (opts = {}) {
       return {
         ok: false,
         rejected: 'already_active',
-        message: `⚠️ Harness 模式已激活 (storyId: ${active.storyId} "${activeState.title || ''}", Phase ${activeState.phase})，请先执行 ${HARNESS_CMD} end`,
-        current: { storyId: active.storyId, phase: activeState.phase, title: activeState.title }
+        message: `⚠️ Harness 模式已激活 (storyId: ${active.storyId} "${getStoryTitle(active.storyId)}", Phase ${activeState.phase})，请先执行 ${HARNESS_CMD} end`,
+        current: { storyId: active.storyId, phase: activeState.phase, title: getStoryTitle(active.storyId) }
       }
     }
     // 过期指针（对应 Story 已完结/归档/删除）自动清理
     clearActiveStory()
   }
 
-  const storyId = stripStoryPrefix(opts.storyId) || generateStoryId()
+  const storyId = candidateStoryId || generateStoryId()
   const title = opts.title || (parsedInput && parsedInput.title) || '待定'
 
   // 3. 防覆盖保护
@@ -244,16 +263,14 @@ function startWorkflow (opts = {}) {
     }
   }
 
-  // 4. 摄入 story-input.json
+  // 4. 合并并写入唯一静态输入/身份档案 story-info.json（不参与归档）
   ensureStoryDir(storyId)
-  let storyInputPath = null
-  if (parsedInput) {
-    if (!parsedInput.storyId) parsedInput.storyId = storyId
-    if (!parsedInput.title && title) parsedInput.title = title
-    if (!parsedInput.createdAt) parsedInput.createdAt = new Date().toISOString()
-    storyInputPath = path.join(getStoryDir(storyId), ARTIFACT.STORY_INPUT)
-    fs.writeFileSync(storyInputPath, JSON.stringify(parsedInput, null, 2) + '\n', 'utf-8')
-  }
+  const info = upsertStoryInfo(storyId, {
+    title,
+    mode,
+    sources: parsedInput ? parsedInput.sources : null
+  })
+  const storyInfoPath = path.join(getStoryDir(storyId), ARTIFACT.STORY_INFO)
 
   // 5. 推导原型/Figma 门控 & 确保 repos.json
   const protoRequired = (bypass || mode === 'fixbugs')
@@ -264,9 +281,10 @@ function startWorkflow (opts = {}) {
   const primaryRoot = reposConfig && reposConfig.primary && reposConfig.repos ? reposConfig.repos[reposConfig.primary] : null
   const gitBaseline = probeGitBaseline(primaryRoot)
 
-  // 6. 构建并写入 e2e-state.json
+  // 6. 构建并写入纯运行时状态机 e2e-state.json（跟随归档）
   const now = new Date().toISOString()
   const initialPhase = bypass ? 2 : 0
+  const round = Math.max(0, ...listRoundNumbers(getStoryDir(storyId))) + 1
   const phases = {}
   for (let i = 0; i < PHASE_SLUGS.length; i++) {
     const key = `${i}_${PHASE_SLUGS[i]}`
@@ -277,11 +295,11 @@ function startWorkflow (opts = {}) {
 
   const state = {
     storyId,
-    title,
-    phase: initialPhase,
-    status: 'running',
+    round,
     mode,
     bypass: Boolean(bypass),
+    phase: initialPhase,
+    status: 'running',
     createdAt: now,
     updatedAt: now,
     hasFigmaDesign: figma.enabled,
@@ -293,43 +311,72 @@ function startWorkflow (opts = {}) {
       prototypeRequiredReason: protoRequired.reason
     },
     lastWarnings: [],
-    history: [{ at: now, event: 'started', phase: initialPhase, mode, bypass: Boolean(bypass) }],
+    history: [{ at: now, event: 'started', round, phase: initialPhase, mode, bypass: Boolean(bypass) }],
     phases
   }
 
   writeStateFile(storyId, state)
-  ensureStoryInfo(storyId, { title, mode, phase: initialPhase, sources: parsedInput ? parsedInput.sources : null })
   writeActiveStory(storyId)
 
   return {
     ok: true,
     storyId,
-    title,
+    round,
+    title: info.title,
     mode,
     phase: initialPhase,
     phaseName: getPhaseName(initialPhase),
     hasFigmaDesign: figma.enabled,
     prototypeRequired: protoRequired.required,
     primaryRepo: reposConfig.primary,
-    storyInputFile: storyInputPath ? toPosix(storyInputPath) : null,
+    storyInfoFile: toPosix(storyInfoPath),
     nextCommand: `${HARNESS_CMD} next ${storyId}`
   }
 }
 
-function refreshStoryInput (storyId, hasFigma = false) {
+function refreshStoryInput (storyId, opts = {}) {
   storyId = stripStoryPrefix(storyId)
+  const hasFigma = Boolean(opts && opts.hasFigma)
+
   const state = readStateFile(storyId)
   if (!state || state._parseError) {
     return { ok: false, errors: [state?._parseError || `e2e-state.json 不存在: ${storyId}`] }
   }
-  const input = readJsonArtifact(storyId, ARTIFACT.STORY_INPUT)
-  if (!input || input._parseError) {
-    return { ok: false, errors: [input?._parseError || `story-input.json 不存在: ${storyId}`] }
+
+  let incomingSources = null
+  let incomingMode = opts.modeExplicit ? opts.mode : null
+  let incomingTitle = opts.title || null
+  if (opts.inputFile) {
+    const fileCheck = validateStoryInfoFile(opts.inputFile)
+    if (!fileCheck.valid) return { ok: false, errors: fileCheck.errors }
+    if (opts.modeExplicit && opts.mode !== fileCheck.data.mode) {
+      return { ok: false, errors: [`mode 冲突: --mode=${opts.mode} 与输入文件的 mode="${fileCheck.data.mode}" 不一致`] }
+    }
+    incomingSources = fileCheck.data.sources
+    incomingMode = fileCheck.data.mode
+    if (fileCheck.data.title && !incomingTitle) incomingTitle = fileCheck.data.title
   }
-  const check = validateStoryInputData(input)
+
+  if (incomingSources || opts.appendText || incomingMode || incomingTitle) {
+    const upd = updateStoryInfoSources(storyId, {
+      sources: incomingSources,
+      appendText: opts.appendText,
+      mode: incomingMode,
+      title: incomingTitle
+    })
+    if (!upd.info) {
+      return { ok: false, errors: [`story-info.json 不存在或解析失败: ${storyId}`] }
+    }
+  }
+
+  const info = readStoryInfo(storyId)
+  if (!info || info._parseError) {
+    return { ok: false, errors: [info?._parseError || `story-info.json 不存在: ${storyId}`] }
+  }
+  const check = validateStoryInfoData(info)
   if (!check.valid) return { ok: false, errors: check.errors }
 
-  const mode = input.mode
+  const mode = info.mode
   const protoRequired = (state.bypass || mode === 'fixbugs')
     ? { required: false, reason: state.bypass ? 'bypass 模式' : 'fixbugs 无原型依赖' }
     : isPrototypeRequired(storyId)
@@ -346,7 +393,6 @@ function refreshStoryInput (storyId, hasFigma = false) {
   state.updatedAt = new Date().toISOString()
   pushHistory(state, { event: 'refresh_input', mode, hasFigmaDesign: figma.enabled, prototypeRequired: protoRequired.required })
   writeStateFile(storyId, state)
-  refreshStoryInfoSources(storyId, input.sources)
 
   return {
     ok: true,
@@ -390,8 +436,15 @@ function resumeWorkflow (storyId) {
   if (!storyId) return { ok: false, error: '用法: harness.js resume <storyId>' }
 
   const state = readStateFile(storyId)
-  if (!state || state._parseError) {
-    return { ok: false, error: state?._parseError || `e2e-state.json 不存在: ${storyId}` }
+  if (!state) {
+    const rounds = listRoundNumbers(getStoryDir(storyId))
+    if (rounds.length > 0) {
+      return { ok: false, error: `Story 已归档 (round ${rounds[rounds.length - 1]})，请先执行 ${HARNESS_CMD} restore ${storyId}` }
+    }
+    return { ok: false, error: `e2e-state.json 不存在: ${storyId}` }
+  }
+  if (state._parseError) {
+    return { ok: false, error: state._parseError }
   }
   if (state.status === 'archived') {
     return { ok: false, error: `Story 已归档，请先执行 ${HARNESS_CMD} restore ${storyId}` }
@@ -409,7 +462,7 @@ function resumeWorkflow (storyId) {
         ok: false,
         rejected: 'already_active',
         message: `⚠️ 另有活跃工作流 (${active.storyId}, Phase ${activeState.phase})，请先执行 ${HARNESS_CMD} end`,
-        current: { storyId: active.storyId, phase: activeState.phase, title: activeState.title }
+        current: { storyId: active.storyId, phase: activeState.phase, title: getStoryTitle(active.storyId) }
       }
     }
     clearActiveStory()
@@ -427,7 +480,7 @@ function resumeWorkflow (storyId) {
     ok: true,
     resumed: true,
     storyId,
-    title: state.title || '',
+    title: getStoryTitle(storyId),
     phase: Number(state.phase),
     phaseName: getPhaseName(Number(state.phase)),
     status: 'running',
@@ -447,7 +500,7 @@ function getStatus () {
   }
   const workflows = findActiveWorkflows().map(w => ({
     storyId: w.storyId,
-    title: w.state.title || '',
+    title: getStoryTitle(w.storyId),
     mode: w.state.mode || 'run',
     phase: w.state.phase,
     phaseName: getPhaseName(w.state.phase),
@@ -471,6 +524,25 @@ function nextStep (storyId) {
   storyId = stripStoryPrefix(storyId)
   const state = readStateFile(storyId)
   if (!state) {
+    const rounds = listRoundNumbers(getStoryDir(storyId))
+    if (rounds.length > 0) {
+      return {
+        storyId,
+        phase: null,
+        phaseName: null,
+        status: 'terminal',
+        nextAgent: null,
+        agentLabel: null,
+        agentPrompt: null,
+        advanceCommand: null,
+        warnings: [`Story 已归档 (round ${rounds[rounds.length - 1]})，工作流结束。`],
+        recovery: {
+          type: 'archived',
+          command: `${HARNESS_CMD} restore ${storyId}`,
+          description: '如需继续，先执行复档'
+        }
+      }
+    }
     return {
       storyId,
       phase: null,
@@ -557,24 +629,29 @@ function nextStep (storyId) {
   // 不能因尚未改代码（0 变更文件 ESLint 通过）而直接跳过开发返回 readyToAdvance。
   if (phase === 2) {
     const isIncrementalFix = fs.existsSync(path.join(getStoryDir(storyId), ARTIFACT.FIX_REQUEST))
+    base.status = 'ready'
+    base.advanceCommand = `${ADVANCE_CMD} ${storyId} 3`
+    if (!isIncrementalFix) {
+      const seq = promptBuilder.buildBatchSequence({ storyId, targetPhase: 2 })
+      if (seq.batches.length > 0) {
+        base.nextAgent = seq.batches[0].agent
+        base.agentLabel = seq.batches[0].agentLabel
+        base.agentPrompt = null
+        base.expectedOutputs = seq.batches[0].expectedOutputs || []
+        base.batches = seq.batches
+        base.instruction = seq.instruction
+        return base
+      }
+    }
     const pb = promptBuilder.buildAgentPrompt({
       storyId,
       targetPhase: 2,
       scope: isIncrementalFix ? 'incremental' : undefined
     })
-    base.status = 'ready'
     base.nextAgent = pb.agent
     base.agentLabel = pb.agentLabel
     base.agentPrompt = pb.agentPrompt
     base.expectedOutputs = pb.expectedOutputs
-    base.advanceCommand = `${ADVANCE_CMD} ${storyId} 3`
-    if (!isIncrementalFix) {
-      const seq = promptBuilder.buildBatchSequence({ storyId, targetPhase: 2 })
-      if (seq.batches.length > 0) {
-        base.batches = seq.batches
-        base.instruction = seq.instruction
-      }
-    }
     return base
   }
 
@@ -813,8 +890,13 @@ function advancePhase (storyId, targetPhase, opts = {}) {
 function rollbackPhase (storyId, targetPhase) {
   storyId = stripStoryPrefix(storyId)
   const state = readStateFile(storyId)
-  if (!state || state._parseError) {
-    return { exitCode: 1, output: { success: false, error: state?._parseError || 'e2e-state.json 不存在', storyId } }
+  if (!state) {
+    const rounds = listRoundNumbers(getStoryDir(storyId))
+    const err = rounds.length > 0 ? 'Story 已归档，禁止 rollback，请先 restore' : 'e2e-state.json 不存在'
+    return { exitCode: 1, output: { success: false, error: err, storyId } }
+  }
+  if (state._parseError) {
+    return { exitCode: 1, output: { success: false, error: state._parseError, storyId } }
   }
   if (state.status === 'archived') {
     return { exitCode: 1, output: { success: false, error: 'Story 已归档，禁止 rollback，请先 restore', storyId } }
@@ -885,8 +967,13 @@ function rollbackPhase (storyId, targetPhase) {
 function runFixLoop (storyId) {
   storyId = stripStoryPrefix(storyId)
   const state = readStateFile(storyId)
-  if (!state || state._parseError) {
-    return { exitCode: 1, output: { success: false, error: state?._parseError || 'e2e-state.json 不存在', storyId } }
+  if (!state) {
+    const rounds = listRoundNumbers(getStoryDir(storyId))
+    const err = rounds.length > 0 ? 'Story 已归档，禁止 fix-loop，请先 restore' : 'e2e-state.json 不存在'
+    return { exitCode: 1, output: { success: false, error: err, storyId } }
+  }
+  if (state._parseError) {
+    return { exitCode: 1, output: { success: false, error: state._parseError, storyId } }
   }
   if (state.status === 'archived') {
     return { exitCode: 1, output: { success: false, error: 'Story 已归档，禁止 fix-loop', storyId } }
@@ -1161,9 +1248,18 @@ function runCli (argv) {
   }
 
   if (cmd === 'refresh-input') {
-    const hasFigma = rest.includes('--figma')
-    const positional = rest.filter(a => !a.startsWith('--'))
-    const r = refreshStoryInput(positional[0], hasFigma)
+    const inputFlag = takeFlagValue(rest, '--input')
+    const appendTextFlag = takeFlagValue(inputFlag.rest, '--append-text')
+    const modeFlag = takeFlagValue(appendTextFlag.rest, '--mode')
+    const hasFigma = modeFlag.rest.includes('--figma')
+    const positional = modeFlag.rest.filter(a => !a.startsWith('--'))
+    const r = refreshStoryInput(positional[0], {
+      hasFigma,
+      inputFile: inputFlag.value,
+      appendText: appendTextFlag.value,
+      mode: modeFlag.value,
+      modeExplicit: modeFlag.value !== null
+    })
     return emit(r.storyId || positional[0], r, r.ok ? 0 : 1)
   }
 
@@ -1275,7 +1371,6 @@ if (require.main === module) {
 module.exports = {
   startWorkflow,
   resumeWorkflow,
-  refreshStoryInput,
   endWorkflow,
   getStatus,
   nextStep,
@@ -1287,6 +1382,5 @@ module.exports = {
   archiveStory,
   restoreStory,
   listArchives,
-  archiveStatus,
-  syncDecisionsToRequirementDoc
+  archiveStatus
 }

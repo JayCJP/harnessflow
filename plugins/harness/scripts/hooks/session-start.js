@@ -7,7 +7,7 @@
 
 const { readStdin } = require('../lib/stdin')
 const { HARNESS_CMD } = require('../lib/paths')
-const { findActiveWorkflows, readActiveStory, readStateFile, isWorkflowTerminal } = require('../lib/story-state')
+const { findActiveWorkflows, readActiveStory, readStateFile, isWorkflowTerminal, getStoryTitle } = require('../lib/story-state')
 const { getPhaseName } = require('../lib/phases')
 const { checkOpenQuestions } = require('../lib/contracts')
 
@@ -48,7 +48,7 @@ function buildAdditionalContext (activePointer, stalePointer, workflowResults) {
     const { storyId, state, pendingCount } = sorted[i]
     const lockTag = activePointer && !stalePointer && activePointer.storyId === storyId ? ' [ACTIVE]' : ''
     const bits = [
-      `${storyId}${lockTag} 「${state.title || '未知'}」`,
+      `${storyId}${lockTag} 「${getStoryTitle(storyId) || '未知'}」`,
       `Phase ${state.phase}(${getPhaseName(state.phase)})`,
       state.status
     ]

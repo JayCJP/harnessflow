@@ -12,7 +12,7 @@ const SCRIPTS_DIR = path.join(__dirname, '..')
 const harness = require(path.join(SCRIPTS_DIR, 'commands', 'harness'))
 const policy = require(path.join(SCRIPTS_DIR, 'services', 'policy'))
 const { buildAgentPrompt } = require(path.join(SCRIPTS_DIR, 'services', 'prompt-builder'))
-const { readStateFile } = require(path.join(SCRIPTS_DIR, 'lib/story-state'))
+const { readStateFile, readStoryInfo } = require(path.join(SCRIPTS_DIR, 'lib/story-state'))
 
 // ── 1. 0 条缺陷命中直接结束 ──
 section('1. fixbugs 0 条缺陷命中 → terminal(no_bugs_matched)')
@@ -30,22 +30,21 @@ const n0 = harness.nextStep('FB-ZERO')
 ok('bugs=[] -> next 直接返回 terminal / no_bugs_matched', n0.status === 'terminal' && n0.recovery.type === 'no_bugs_matched')
 harness.endWorkflow()
 
-// ── 2. story-info 缺参回退 + bug-list 分诊 + 前端排期边界 ──
-section('2. fixbugs 分诊门控 + 排期边界 + story-info 缺参回退')
+// ── 2. 预置 story-info.json 直接建流 + 归档复跑自动继承 sources + 前端排期边界 ──
+section('2. fixbugs 分诊门控 + 排期边界 + story-info 跨轮合并继承')
 
-const inputFile = path.join(sandbox.root, 'fb-in.json')
-fs.writeFileSync(inputFile, JSON.stringify({
+const dir1 = sandbox.storyDir('FB-1')
+fs.mkdirSync(dir1, { recursive: true })
+// 新方案：主 Agent 直接写 story-info.json 再调用 start（无需 story-input.json + --input）
+fs.writeFileSync(path.join(dir1, 'story-info.json'), JSON.stringify({
   mode: 'fixbugs',
   sources: { tapdUrl: 'https://tapd.cn/1', workspaceId: '100', storyIdInTapd: '200', owner: 'Alice' }
 }))
-const r1 = harness.startWorkflow({ storyId: 'FB-1', title: '修弹窗 Bug', inputFile })
-ok('fixbugs --input 启动成功', r1.ok)
+const r1 = harness.startWorkflow({ storyId: 'FB-1', title: '修弹窗 Bug' })
+ok('预置 story-info.json 直接 start 成功（自动识别 mode=fixbugs）', r1.ok && r1.mode === 'fixbugs')
 
-const dir1 = sandbox.storyDir('FB-1')
-// 模拟二轮 story-input 省略 tapd 三要素，验证从 story-info.json 补缺提示
-fs.writeFileSync(path.join(dir1, 'story-input.json'), JSON.stringify({ mode: 'fixbugs', sources: { owner: 'Alice' } }))
 const p0 = buildAgentPrompt({ storyId: 'FB-1', targetPhase: 0 })
-ok('Phase 0 prompt 注入 story-info 缺参回退提示', p0.agentPrompt.includes('story-info.json'))
+ok('Phase 0 prompt 指向 story-info.json', p0.agentPrompt.includes('story-info.json'))
 
 fs.writeFileSync(path.join(dir1, 'requirement-analysis.md'), '# 需求\nBug #1218765\n')
 fs.writeFileSync(path.join(dir1, 'acceptance-criteria.json'), JSON.stringify({ criteria: [{ id: 'AC-1', description: 'Bug #1218765 修复' }] }))
@@ -71,6 +70,19 @@ fs.writeFileSync(path.join(dir1, 'task-dag.json'), JSON.stringify({
   tasks: [{ id: 'task-01', bugId: '1218765', title: '修复弹窗重置', files: ['src/Modal.vue'], acceptanceCriteria: ['AC-1'] }]
 }))
 ok('正确承接前端 Bug 后 Phase 1→2 门控通过', harness.advancePhase('FB-1', 2).exitCode === 0)
+
+// 强制归档后用仅含 owner 的第二轮输入复跑，验证自动继承 tapdUrl/workspaceId/storyIdInTapd
+harness.archiveStory('FB-1', { force: true })
+const r2In = path.join(sandbox.root, 'fb-r2.json')
+fs.writeFileSync(r2In, JSON.stringify({ mode: 'fixbugs', sources: { owner: 'Bob' } }))
+const r2 = harness.startWorkflow({ storyId: 'FB-1', title: '修弹窗 Bug R2', inputFile: r2In })
+const infoR2 = readStoryInfo('FB-1')
+ok('二轮复跑脚本层自动合并继承 tapd 三要素并更新 owner',
+  r2.ok && r2.round === 2 &&
+  infoR2?.sources?.tapdUrl === 'https://tapd.cn/1' &&
+  infoR2?.sources?.workspaceId === '100' &&
+  infoR2?.sources?.storyIdInTapd === '200' &&
+  infoR2?.sources?.owner === 'Bob')
 
 harness.endWorkflow()
 summarize(sandbox)

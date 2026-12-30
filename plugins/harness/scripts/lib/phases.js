@@ -63,7 +63,7 @@ const PHASE_AGENTS = {
   0: {
     agent: 'requirement-analyst',
     label: '需求分析师',
-    instruction: '读取 story-input.json，产出需求分析文档、可测试的验收标准和待确认问题（fixbugs 模式先做 Bug 分析）'
+    instruction: '读取 story-info.json，产出需求分析文档、可测试的验收标准和待确认问题（fixbugs 模式先做 Bug 分析）'
   },
   1: {
     agent: 'task-planner',

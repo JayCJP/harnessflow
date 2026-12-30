@@ -108,6 +108,17 @@ function isOpenQuestionsPath (filePath) {
   return norm.includes('.codebuddy/plans/') && norm.endsWith('/' + ARTIFACT.OPEN_QUESTIONS)
 }
 
+function isStoryInfoPath (filePath) {
+  const norm = toNorm(filePath)
+  return norm.includes('.codebuddy/plans/') && norm.endsWith('/' + ARTIFACT.STORY_INFO)
+}
+
+function isStoryInfoLocked (storyId) {
+  if (!storyId) return false
+  const st = readStateFile(storyId)
+  return Boolean(st && !st._parseError && !isWorkflowTerminal(st) && st.status !== 'archived')
+}
+
 function getActiveContext () {
   const active = readActiveStory()
   if (!active || !active.storyId) return null
@@ -164,6 +175,18 @@ runHook('PreToolUse', ctx => {
           { channel: 'file-tool', reason: 'open_questions_confirmation_violation', tool: toolName, filePath: fp, currentPhase: active ? active.phase : null },
           `BLOCKED: 禁止直接向 open-questions.json 写入 confirmation 字段。拿到用户答复后请执行 ${HARNESS_CMD} confirm ${sid} --qid <Q-N> --answer "<用户原话>"（或 --accept / --accept-all）。`
         )
+      }
+
+      // 2.5 story-info.json 建流前允许写入；建流后（存在未归档/未终态 e2e-state.json）禁止直写，须走 refresh-input
+      if (isStoryInfoPath(fp)) {
+        const sid = extractStoryIdFromPath(fp) || (active && active.storyId)
+        if (isStoryInfoLocked(sid)) {
+          return denyAndLog(
+            sid,
+            { channel: 'file-tool', reason: 'story_info_locked', tool: toolName, targetFile: ARTIFACT.STORY_INFO, filePath: fp, currentPhase: active ? active.phase : null },
+            `BLOCKED: 工作流已启动 (${sid})，禁止直接写入 story-info.json。如需补充或修改输入源，请执行 ${HARNESS_CMD} refresh-input ${sid}。`
+          )
+        }
       }
 
       // 以下规则仅在存在激活工作流时生效
@@ -243,6 +266,20 @@ runHook('PreToolUse', ctx => {
         { channel: 'shell', reason: 'open_questions_shell_violation', tool: toolName, command, currentPhase: active ? active.phase : null },
         `BLOCKED: 禁止通过 shell 修改 open-questions.json。用户确认请执行 ${HARNESS_CMD} confirm ${sid} --qid <Q-N> --answer "<用户原话>"（或 --accept / --accept-all）。`
       )
+    }
+
+    // 2.5 story-info.json 建流后禁止通过 shell 直写
+    if (seg.includes(ARTIFACT.STORY_INFO) &&
+        !isCleanAuthorized(seg, AUTH_HARNESS_RE) &&
+        hasShellWriteIntent(seg)) {
+      const sid = extractStoryIdFromPath(seg) || (active && active.storyId)
+      if (isStoryInfoLocked(sid)) {
+        return denyAndLog(
+          sid,
+          { channel: 'shell', reason: 'story_info_locked', tool: toolName, command, targetFile: ARTIFACT.STORY_INFO, currentPhase: active ? active.phase : null },
+          `BLOCKED: 工作流已启动 (${sid})，禁止通过 shell 修改 story-info.json。如需变更输入源，请执行 ${HARNESS_CMD} refresh-input ${sid}。`
+        )
+      }
     }
 
     if (!active) continue

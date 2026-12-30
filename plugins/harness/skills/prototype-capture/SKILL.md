@@ -121,7 +121,7 @@ node "<skill 根>/scripts/capture.js" <子命令> [选项]
 | 认不出宿主平台 | 脚本标 `need_llm`；按 `nextAction` 处理，或向用户索要截图 |
 
 > 降级项会**两处呈现**：受影响页面的内联标记 + 材料末尾「局限与待确认」汇总。
-> 存疑项请提醒需求分析师转 `open-questions.json` 的**非 blocking** 待确认项。
+> 存疑项请提醒需求分析师转 `open-questions.json` 并标 `blocking: false`（不阻塞门控，有建议稿时默认按建议稿推进，无建议稿仍需补稿）。
 
 ## 未安装 playwright-cli 时
 
