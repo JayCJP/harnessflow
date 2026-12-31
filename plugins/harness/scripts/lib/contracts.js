@@ -679,6 +679,24 @@ function checkCodeReview (storyId) {
   return result
 }
 
+function isValidCommitRef (val) {
+  if (isNonEmptyString(val)) return val.trim().length >= 7
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const vals = Object.values(val)
+    return vals.length > 0 && vals.every(v => isNonEmptyString(v) && v.trim().length >= 7)
+  }
+  return false
+}
+
+function isValidMrUrlRef (val) {
+  if (isNonEmptyString(val)) return true
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const vals = Object.values(val)
+    return vals.length > 0 && vals.every(v => isNonEmptyString(v))
+  }
+  return false
+}
+
 function checkGitSubmit (storyId) {
   const result = { exists: false, valid: false, data: null, issues: [], errors: [] }
   const data = readJsonArtifact(storyId, ARTIFACT.GIT_SUBMIT)
@@ -694,11 +712,11 @@ function checkGitSubmit (storyId) {
   result.data = data
 
   if (!isNonEmptyString(data.storyId)) pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少 storyId', '补充 storyId')
-  if (!isNonEmptyString(data.commitHash) || data.commitHash.trim().length < 7) {
-    pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少合法 commitHash（至少 7 位）', '补充真实 git commit hash')
+  if (!isValidCommitRef(data.commitHash)) {
+    pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少合法 commitHash（至少 7 位，或非空多仓映射）', '补充真实 git commit hash')
   }
   if (!isNonEmptyString(data.branch)) pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少 branch', '补充已推送的开发分支名')
-  if (!isNonEmptyString(data.mrUrl)) pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少 mrUrl（MR 未创建）', '创建 MR 并写入真实 mrUrl')
+  if (!isValidMrUrlRef(data.mrUrl)) pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少 mrUrl（MR 未创建）', '创建 MR 并写入真实 mrUrl')
   if (!isNonEmptyString(data.targetBranch)) pushIssue(result, 'git_submit_incomplete', 'git-submit.json 缺少 targetBranch', '补充 MR 目标分支（如 dev）')
 
   result.valid = result.errors.length === 0

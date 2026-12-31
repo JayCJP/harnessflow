@@ -693,7 +693,7 @@ function nextStep (storyId) {
           '以下待确认项必须经用户确认:\n' + list +
           `\n\n拿到用户答复后逐条执行:\n  ${HARNESS_CMD} confirm ${storyId} --qid <Q-N> --answer "<用户原话>"\n` +
           '（采纳建议稿用 --accept；用户明确说“全部采纳”用 --accept-all）\n' +
-          '若用户答复引出需求变更或新问题，可再 Spawn 需求分析师更新需求/AC/追加新 Q；确认完毕后重新执行 next。' +
+          '若用户答复引出需求变更或新问题，须留在 Phase 0 先 Spawn 需求分析师更新需求/AC/追加新 Q，然后再重新执行 next（严禁提前 advance 1）。' +
           noPropNote
       }
       return base

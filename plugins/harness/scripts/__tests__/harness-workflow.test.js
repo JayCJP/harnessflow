@@ -510,4 +510,70 @@ ok('多条累计超过 1600 字预算时降级截断并附回查提示',
   decPbBudget.agentPrompt.includes('完整裁决原文见') &&
   decPbBudget.agentPrompt.includes('requirement-analysis.md'))
 
+// ── 9. 多仓 git-submit.json 校验 & Phase 0 多轮询问 ──
+section('9. 多仓 git-submit.json 校验 & Phase 0 多轮询问')
+
+const { checkGitSubmit } = require('../lib/contracts')
+
+const multiDir = path.join(sandbox.root, '.codebuddy', 'plans', 'S-MULTI')
+fs.mkdirSync(multiDir, { recursive: true })
+fs.writeFileSync(path.join(multiDir, 'story-info.json'), JSON.stringify({
+  mode: 'run',
+  sources: { text: '多仓交付与多轮询问测试' }
+}, null, 2))
+harness.endWorkflow()
+harness.startWorkflow({ storyId: 'S-MULTI', title: '多仓与多轮询问' })
+fs.writeFileSync(path.join(multiDir, 'requirement-analysis.md'), '# 需求\n')
+fs.writeFileSync(path.join(multiDir, 'acceptance-criteria.json'), JSON.stringify({
+  featurePoints: [{ id: 'FP-1', source: '需求', coverage: 'covered', acIds: ['AC-1'] }],
+  criteria: [{ id: 'AC-1', description: '功能正常' }]
+}, null, 2))
+fs.writeFileSync(path.join(multiDir, 'open-questions.json'), JSON.stringify({
+  questions: [
+    { id: 'Q-1', blocking: true, question: '第一轮阻塞问题？', resolution: '选 A' },
+    { id: 'Q-2', blocking: false, question: '非阻塞问题？', resolution: '按默认' }
+  ]
+}, null, 2))
+
+const mr1 = harness.nextStep('S-MULTI')
+ok('多轮询问第 1 轮：next 返回 blocked/user_confirmation_required',
+  mr1.status === 'blocked' && mr1.recovery?.type === 'user_confirmation_required')
+ok('confirm Q-1 成功', harness.confirmQuestion('S-MULTI', { qid: 'Q-1', answer: '选 A' }).ok === true)
+
+// 模拟需求分析师根据 Q-1 答复追加第 2 轮阻塞问题 Q-3（保留 Q-1 confirmation 与未答复的 Q-2）
+const oqAfterR1 = JSON.parse(fs.readFileSync(path.join(multiDir, 'open-questions.json'), 'utf8'))
+oqAfterR1.questions.push({ id: 'Q-3', blocking: true, question: '第二轮追问？', resolution: '选 B' })
+fs.writeFileSync(path.join(multiDir, 'open-questions.json'), JSON.stringify(oqAfterR1, null, 2))
+
+const mr2 = harness.nextStep('S-MULTI')
+ok('多轮询问第 2 轮：追加阻塞 Q-3 后 next 再次返回 blocked/user_confirmation_required',
+  mr2.status === 'blocked' && mr2.recovery?.type === 'user_confirmation_required' &&
+  mr2.recovery.description.includes('Q-3'))
+ok('confirm Q-3 成功', harness.confirmQuestion('S-MULTI', { qid: 'Q-3', answer: '选 B' }).ok === true)
+
+const mrDone = harness.nextStep('S-MULTI')
+ok('两轮阻塞问题均确认后（非阻塞 Q-2 无需 confirmation），next 返回 readyToAdvance=true',
+  mrDone.status === 'ready' && mrDone.readyToAdvance === true)
+
+// 校验 checkGitSubmit 对多仓对象映射的兼容性
+fs.writeFileSync(path.join(multiDir, 'git-submit.json'), JSON.stringify({
+  storyId: 'S-MULTI',
+  commitHash: { userlive: '3ef66b2b8a', imliveweb: '995945315e' },
+  branch: 'feat/S-MULTI',
+  mrUrl: { userlive: 'https://gitlab.example.com/u/1', imliveweb: 'https://gitlab.example.com/i/2' },
+  targetBranch: 'dev'
+}, null, 2))
+ok('checkGitSubmit 支持多仓 commitHash/mrUrl 对象映射', checkGitSubmit('S-MULTI').valid === true)
+
+fs.writeFileSync(path.join(multiDir, 'git-submit.json'), JSON.stringify({
+  storyId: 'S-MULTI',
+  commitHash: { userlive: '3ef66b2b8a', imliveweb: 'bad' },
+  branch: 'feat/S-MULTI',
+  mrUrl: { userlive: 'https://gitlab.example.com/u/1', imliveweb: '' },
+  targetBranch: 'dev'
+}, null, 2))
+const badMultiSubmit = checkGitSubmit('S-MULTI')
+ok('checkGitSubmit 拦截多仓映射中过短 commitHash 或空 mrUrl',
+  badMultiSubmit.valid === false && badMultiSubmit.errors.length === 2)
+
 summarize(sandbox)
