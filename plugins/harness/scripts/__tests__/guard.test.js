@@ -200,9 +200,11 @@ const jsonModeRes = runGuard(
   { tool_name: 'Write', tool_input: { file_path: srcFile, content: 'x' } },
   { HARNESS_HOOK_EXIT_MODE: 'json' }
 )
-ok('HARNESS_HOOK_EXIT_MODE=json 返回 exit 0 + permissionDecision=deny',
-  jsonModeRes.status === 0 && jsonModeRes.json?.hookSpecificOutput?.permissionDecision === 'deny',
-  `status=${jsonModeRes.status} stdout=${jsonModeRes.stdout}`)
+ok('HARNESS_HOOK_EXIT_MODE=json 返回 exit 0 + permissionDecision=deny 且无冗余 stderr',
+  jsonModeRes.status === 0 &&
+  jsonModeRes.json?.hookSpecificOutput?.permissionDecision === 'deny' &&
+  (jsonModeRes.stderr || '').trim() === '',
+  `status=${jsonModeRes.status} stdout=${jsonModeRes.stdout} stderr=${jsonModeRes.stderr}`)
 
 // ── 7. debug.jsonl 留痕校验（含顶层 source 与 phase） ──
 section('7. guard.js 拒绝事件写入 debug.jsonl（含 source/phase）')
@@ -240,5 +242,63 @@ const ssIdle = runSessionStart()
 ok('无活跃工作流时仅输出 {continue:true}，不注入 additionalContext',
   ssIdle.status === 0 && ssIdle.json?.continue === true && ssIdle.json?.hookSpecificOutput === undefined,
   ssIdle.stdout)
+
+// ── 9. 非 Harness 项目快路径与 SessionStart Fail-Open ──
+section('9. 无 .codebuddy/plans 快路径（不绕过无条件保护）与 SessionStart Fail-Open')
+
+const idleSandbox = makeSandbox('harness-idle-')
+try {
+  const runIdleGuard = (payload) => {
+    const r = spawnSync(process.execPath, [GUARD_JS], {
+      input: JSON.stringify(payload),
+      encoding: 'utf-8',
+      env: { ...process.env, CODEBUDDY_PROJECT_DIR: idleSandbox.root, CLAUDE_PROJECT_DIR: idleSandbox.root }
+    })
+    let json = null
+    try { json = JSON.parse((r.stdout || '').trim()) } catch (e) {}
+    return { status: r.status, json }
+  }
+  const runIdleSessionStart = () => {
+    const r = spawnSync(process.execPath, [SESSION_START_JS], {
+      input: '{}',
+      encoding: 'utf-8',
+      env: { ...process.env, CODEBUDDY_PROJECT_DIR: idleSandbox.root, CLAUDE_PROJECT_DIR: idleSandbox.root }
+    })
+    let json = null
+    try { json = JSON.parse((r.stdout || '').trim()) } catch (e) {}
+    return { status: r.status, json, stderr: r.stderr }
+  }
+
+  const fastWrite = runIdleGuard({ tool_name: 'Write', tool_input: { file_path: path.join(idleSandbox.root, 'src', 'App.vue'), content: 'x' } })
+  ok('无 .codebuddy/plans 时 Write src/ 快路径放行', fastWrite.status === 0 && fastWrite.json?.continue === true)
+
+  const extStateWrite = runIdleGuard({
+    tool_name: 'Bash',
+    tool_input: { command: `echo '{}' > "${path.join(idleSandbox.root, '.codebuddy', 'plans', 'X-1', 'e2e-state.json')}"` }
+  })
+  ok('快路径不绕过无条件状态保护: Bash 写 e2e-state.json -> DENY', extStateWrite.status === 2)
+
+  const extOqWrite = runIdleGuard({
+    tool_name: 'Write',
+    tool_input: {
+      file_path: path.join(idleSandbox.root, '.codebuddy', 'plans', 'X-1', 'open-questions.json'),
+      content: '{"questions":[{"id":"Q-1","confirmation":{"answer":"ok"}}]}'
+    }
+  })
+  ok('快路径不绕过 open-questions.json confirmation 保护 -> DENY', extOqWrite.status === 2)
+
+  const ssNoPlans = runIdleSessionStart()
+  ok('无 .codebuddy/plans 时 session-start.js 静默输出 {continue:true}',
+    ssNoPlans.status === 0 && ssNoPlans.json?.continue === true && ssNoPlans.json?.hookSpecificOutput === undefined)
+
+  // 构造异常现场（.active-story 是目录而非文件），验证 SessionStart Fail-Open 不炸会话
+  fs.mkdirSync(path.join(idleSandbox.root, '.codebuddy', 'plans', '.active-story'), { recursive: true })
+  const ssCorrupt = runIdleSessionStart()
+  ok('异常状态文件时 session-start.js Fail-Open 返回 exit 0 + {continue:true}',
+    ssCorrupt.status === 0 && ssCorrupt.json?.continue === true,
+    `status=${ssCorrupt.status} stderr=${ssCorrupt.stderr}`)
+} finally {
+  idleSandbox.cleanup()
+}
 
 summarize(sandbox)

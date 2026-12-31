@@ -9,6 +9,5 @@
 
 - **放行（Allow）**：`exit 0`，`stdout` 输出 `{"continue":true}`（不输出 `permissionDecision: "allow"`，把正常权限流交回宿主）。
 - **拒绝（Deny）**：
-  - **`stderr`**：输出完整中文原因 + 下一步可执行替代命令（Claude Code / CodeBuddy `exit 2` 协议下直达模型用于自纠）；
-  - **`stdout`**：同步输出标准 JSON `{ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..." } }`（**不设 `continue: false`**，只拦单次工具调用、不强停整个会话）；
-  - **退出码**：默认 `exit 2`（全版本宿主硬拦截）；设置 `HARNESS_HOOK_EXIT_MODE=json` 时可切为 `exit 0` 纯 JSON 模式。
+  - **默认模式（`exit 2`，全宿主兼容）**：`stderr` 输出完整中文原因 + 下一步可执行替代命令（Claude Code `exit 2` 协议下读取 `stderr` 并忽略 `stdout`），`stdout` 同步输出标准 JSON 供兼容宿主读取（**不设 `continue: false`**，只拦单次工具调用、不强停整个会话）；
+  - **纯 JSON 模式（`HARNESS_HOOK_EXIT_MODE=json`）**：以 `exit 0` 退出，仅向 `stdout` 输出 `{ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..." } }`（不额外写入 `stderr`）。

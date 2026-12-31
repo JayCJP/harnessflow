@@ -12,10 +12,56 @@
  * @module guard-hook
  */
 
+const fs = require('fs')
 const path = require('path')
-const { runHook, WRITE_TOOLS, SHELL_TOOLS } = require('../lib/hook-runner')
+const { readStdin, runHook, WRITE_TOOLS, SHELL_TOOLS } = require('../lib/hook-runner')
+const { ARTIFACT, ACTIVE_STORY_FILE } = require('../lib/artifacts')
+
+/** 即使无 .active-story 也必须进入完整守卫检查的受保护文件名 */
+const ALWAYS_GUARDED_NAMES = [
+  ARTIFACT.E2E_STATE,
+  '.active-story',
+  ARTIFACT.OPEN_QUESTIONS,
+  ARTIFACT.STORY_INFO
+]
+
+/**
+ * 极速放行（Fast-Path）：
+ * 当当前项目不存在 .active-story 且本次 tool_input 完全不涉及受保护计划文件名时，
+ * 直接输出 { continue: true } 并退出，避免在非 Harness 项目高频调用 Bash/Edit 时加载重型模块。
+ */
+function tryFastPathAllow () {
+  const stdinData = readStdin()
+  if (!stdinData.trim()) {
+    console.log(JSON.stringify({ continue: true }))
+    process.exit(0)
+  }
+
+  let raw = {}
+  try {
+    raw = JSON.parse(stdinData)
+  } catch (e) {
+    console.log(JSON.stringify({ continue: true }))
+    process.exit(0)
+  }
+
+  const toolName = raw.tool_name || ''
+  if (!WRITE_TOOLS.includes(toolName) && !SHELL_TOOLS.includes(toolName)) {
+    console.log(JSON.stringify({ continue: true }))
+    process.exit(0)
+  }
+
+  if (!fs.existsSync(ACTIVE_STORY_FILE) && !ALWAYS_GUARDED_NAMES.some(name => stdinData.includes(name))) {
+    console.log(JSON.stringify({ continue: true }))
+    process.exit(0)
+  }
+
+  return stdinData
+}
+
+const preReadStdin = tryFastPathAllow()
+
 const { HARNESS_CMD, toPosix } = require('../lib/paths')
-const { ARTIFACT } = require('../lib/artifacts')
 const { isSrcFile } = require('../lib/repos')
 const { readActiveStory, readStateFile, isWorkflowTerminal } = require('../lib/story-state')
 const { getPhaseName } = require('../lib/phases')
@@ -324,4 +370,4 @@ runHook('PreToolUse', ctx => {
   }
 
   return { decision: 'allow' }
-})
+}, { stdinData: preReadStdin })

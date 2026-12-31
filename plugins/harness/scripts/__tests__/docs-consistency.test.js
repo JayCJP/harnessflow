@@ -119,4 +119,18 @@ const readmeDoc = readUtf8(path.join(REPO_ROOT, 'README.md'))
 ok('README.md 平台徽章锚点 #安装与环境 与标题 ## 安装与环境 一致',
   readmeDoc.includes('](#安装与环境)') && readmeDoc.includes('## 安装与环境'))
 
+// ════════════════════════════════════════════════════════════
+section('5. Claude Plugin 清单与 hooks.json 规范一致性')
+
+const claudeManifest = JSON.parse(readUtf8(path.join(HARNESS_ROOT, '.claude-plugin/plugin.json')))
+const rootManifest = JSON.parse(readUtf8(path.join(HARNESS_ROOT, 'plugin.json')))
+ok('.claude-plugin/plugin.json 不重复声明默认 hooks/hooks.json（避免 Claude Code 重复加载）',
+  claudeManifest.hooks === undefined)
+ok('.claude-plugin/plugin.json 同步声明符合 Claude 规范的 userConfig.workspaceRoot',
+  Boolean(claudeManifest.userConfig && claudeManifest.userConfig.workspaceRoot &&
+    claudeManifest.userConfig.workspaceRoot.title &&
+    claudeManifest.userConfig.workspaceRoot.description &&
+    rootManifest.userConfig && rootManifest.userConfig.workspaceRoot &&
+    claudeManifest.userConfig.workspaceRoot.default === rootManifest.userConfig.workspaceRoot.default))
+
 summarize()

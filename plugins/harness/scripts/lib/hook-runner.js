@@ -25,10 +25,8 @@
  *     `hookSpecificOutput`），绝不返回 `permissionDecision: "allow"` 以免绕过宿主正常权限流。
  *     空 stdin、非 JSON stdin、handler 抛异常一律放行（Fail-Open，绝不卡死主流程）。
  *   - **拒绝（deny）**:
- *     1. `stderr` 输出面向 AI 的完整中文原因与纠偏命令（Claude Code / CodeBuddy exit 2 协议主反馈通道）；
- *     2. `stdout` 同步输出标准 JSON `{ hookSpecificOutput: { hookEventName, permissionDecision: 'deny', permissionDecisionReason } }`
- *        （**不设 `continue: false`**，只拦当前单次工具调用、引导 AI 自纠，不强行中止整个会话）；
- *     3. 默认以 `exit 2` 退出，保证所有版本宿主都强制阻断；若设置 `HARNESS_HOOK_EXIT_MODE=json` 则以 `exit 0` 退出走纯 JSON 通道。
+ *     1. 默认以 `exit 2` 退出（全版本宿主强拦截），`stderr` 输出面向 AI 的完整中文原因与纠偏命令（Claude Code `exit 2` 协议主反馈通道，该退出码下 Claude Code 会忽略 `stdout`），并同步保留标准 `hookSpecificOutput` JSON 供兼容宿主读取（**不设 `continue: false`**）；
+ *     2. 若设置 `HARNESS_HOOK_EXIT_MODE=json`，则走 Claude Code 结构化 JSON 通道：仅向 `stdout` 输出 `{ hookSpecificOutput: { hookEventName, permissionDecision: 'deny', permissionDecisionReason } }` 并以 `exit 0` 退出（不额外打印 `stderr`）。
  *   - 只依赖 node 内建与零依赖底座（stdin.js），可被任何 hook 安全引用。
  *
  * @module hook-runner
@@ -82,11 +80,16 @@ function emitDeny (eventName, d) {
     }
   }
 
-  // Claude Code / CodeBuddy exit 2 协议通过 stderr 将纠偏原因直接回传给模型；
-  // stdout 同步保留标准 hookSpecificOutput JSON（不含 continue: false，避免强停整个会话）。
+  // Claude Code `exit 0` 结构化 JSON 通道只解析 stdout，不输出冗余 stderr；
+  // 默认 `exit 2` 兼容通道通过 stderr 回传原因（Claude Code 在 exit 2 下忽略 stdout，兼容宿主可读 stdout JSON）。
+  if (process.env.HARNESS_HOOK_EXIT_MODE === 'json') {
+    console.log(JSON.stringify(out))
+    process.exit(0)
+  }
+
   console.error(feedback)
   console.log(JSON.stringify(out))
-  process.exit(process.env.HARNESS_HOOK_EXIT_MODE === 'json' ? 0 : 2)
+  process.exit(2)
 }
 
 /**
@@ -98,10 +101,11 @@ function emitDeny (eventName, d) {
  *   patchPaths: string[], filePath: string, filePaths: string[]
  * }) => ({ decision: 'allow'|'deny', additionalContext?: string, reason?: string }|void)} handler
  *   返回决策；返回 undefined 视为放行。抛异常同样视为放行。
+ * @param {{ stdinData?: string }} [opts] - 可选已读取的 stdin 字符串，避免调用方快路径后重复读 fd 0
  * @returns {never}
  */
-function runHook (eventName, handler) {
-  const stdinData = readStdin()
+function runHook (eventName, handler, opts = {}) {
+  const stdinData = typeof opts.stdinData === 'string' ? opts.stdinData : readStdin()
   if (!stdinData.trim()) emitAllow(eventName)
 
   let raw = {}

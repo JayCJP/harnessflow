@@ -24,5 +24,13 @@
     "./agents/发布助手.md"
   ],
   "skills": "./skills",
-  "hooks": "./hooks/hooks.json"
+  "outputStyles": "./output-styles",
+  "userConfig": {
+    "workspaceRoot": {
+      "title": "默认工作区根目录",
+      "description": "Harness 多仓库/工作区扫描默认根目录",
+      "type": "string",
+      "default": "D:/workfile"
+    }
+  }
 }
