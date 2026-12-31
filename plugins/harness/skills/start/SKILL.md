@@ -85,7 +85,7 @@ Step 3: 子 Agent 汇报完成后按 Phase 分流推进
 
 ## 编排边界
 
-- 状态变更、Phase 推进、用户确认落账与范围补齐统一走 `harness.js`（`guard.js` 会拦截直写 `e2e-state.json` / `.active-story` / `open-questions.json#confirmation` / 非 Phase 2 写 `src/` / 跨 Phase 契约文件）。
+- 状态变更、Phase 推进、用户确认落账与范围补齐统一走 `harness.js`（`guard.js` 会拦截直写 `e2e-state.json` / `.active-story` / 建流后的 `story-info.json` / `open-questions.json#confirmation` / 非 Phase 2 写 `src/` / 跨 Phase 契约文件）。
 - 主 Agent 只做调度、用户沟通与门控执行；需求/Bug 分析、TAPD MCP 调用、任务规划、写业务代码、代码审查与交付提交全部交给对应子 Agent。
 
 ## 按需读取的参考文档

@@ -18,7 +18,7 @@ const fs = require('fs')
 const path = require('path')
 const { execSync } = require('child_process')
 const { PLANS_DIR, getStoryDir, toPosix } = require('../lib/paths')
-const { ARTIFACT } = require('../lib/artifacts')
+const { ARTIFACT, ARCHIVE_DIR } = require('../lib/artifacts')
 const { PHASE_ARTIFACTS, getPhaseName, getPhaseAgent } = require('../lib/phases')
 const { loadRepos } = require('../lib/repos')
 const { readStateFile, readStoryInfo, getMaxFixRounds } = require('../lib/story-state')
@@ -68,20 +68,6 @@ function readStoryContext (storyId, targetPhase) {
     .filter(n => /bug分析报告\.md$/.test(n) || n === 'story-context.md')
     .sort()
     .map(name => `- \`${toPosix(path.join(storyDir, name))}\``)
-}
-
-function readFigmaDesignSpec (storyId, targetPhase) {
-  if (targetPhase !== 2) return []
-  const inv = readJsonArtifact(storyId, ARTIFACT.FIGMA_FRAME_INVENTORY)
-  if (!inv || inv._parseError) return []
-  const withSpec = (inv.frames || []).filter(f => f.designSpec)
-  if (withSpec.length === 0) return []
-  return [
-    '## Figma 设计规格摘要（辅助参考，以 Figma MCP 拉取为准）',
-    '',
-    ...withSpec.map(f => `- **${f.name}** (node ${f.id}): ${f.designSpec}`),
-    ''
-  ]
 }
 
 function buildFigmaAlignInstruction (storyId, targetPhase) {
@@ -147,18 +133,32 @@ function buildFixLoopContext (storyId, targetPhase) {
   if (targetPhase !== 3) return null
   const fixRequest = readJsonArtifact(storyId, ARTIFACT.FIX_REQUEST)
   if (!fixRequest || fixRequest._parseError) return null
-  const hasFixVerification = fs.existsSync(path.join(getStoryDir(storyId), ARTIFACT.FIX_VERIFICATION))
+  const storyDir = getStoryDir(storyId)
+  const hasFixVerification = fs.existsSync(path.join(storyDir, ARTIFACT.FIX_VERIFICATION))
+  const maxRounds = getMaxFixRounds(storyId)
+  const validRound = Number.isInteger(fixRequest.round) && fixRequest.round >= 1 && fixRequest.round <= maxRounds
+  const archivedReviewAbs = validRound
+    ? path.join(storyDir, ARCHIVE_DIR, `code-review-round${fixRequest.round}.archived`)
+    : null
+  const archivedReviewPath = (archivedReviewAbs && fs.existsSync(archivedReviewAbs))
+    ? toPosix(archivedReviewAbs)
+    : null
+  const archivedReviewMissing = Boolean(!archivedReviewPath)
   return {
     active: true,
     round: fixRequest.round,
-    maxRounds: getMaxFixRounds(storyId),
+    maxRounds,
+    validRound,
     sourcePhase: fixRequest.sourcePhase || 3,
     issueCount: Array.isArray(fixRequest.issues) ? fixRequest.issues.length : 0,
     affectedFiles: fixRequest.affectedFiles || [],
     fixVerificationExists: hasFixVerification,
+    archivedReviewPath,
+    archivedReviewMissing,
     instruction: '本次审查为修复回路复查：核对 fix-request.json' +
       (hasFixVerification ? ' + fix-verification.json' : '') +
-      '，逐项更新 code-review.json 对应 issue 状态（fixed / open / skipped）。'
+      (archivedReviewPath ? ' + 上轮审查归档（保留/复核历史 WARNING/SUGGESTION）' : '') +
+      '，整合更新后生成本轮 code-review.json。'
   }
 }
 
@@ -482,7 +482,6 @@ function buildAgentPrompt (opts) {
   const storyContext = incremental ? [] : readStoryContext(storyId, targetPhase)
   const storyInfoSection = buildStoryInfoSection(storyId, targetPhase)
   const storyMode = getStoryMode(storyId)
-  const figmaDesignSpec = incremental ? [] : readFigmaDesignSpec(storyId, targetPhase)
   const figmaAlignInstruction = buildFigmaAlignInstruction(storyId, targetPhase)
   const taskPlannerFigmaInstruction = targetPhase === 1 ? buildTaskPlannerFigmaInstruction(storyId) : []
   const fixLoopContext = buildFixLoopContext(storyId, targetPhase)
@@ -557,12 +556,16 @@ function buildAgentPrompt (opts) {
     storyContext.length > 0 ? `## Story 背景资料\n${storyContext.join('\n')}\n` : '',
     taskPlannerFigmaInstruction.join('\n'),
     figmaAlignInstruction.join('\n'),
-    figmaDesignSpec.join('\n'),
     confirmedDecisionsSection.join('\n'),
     phase4GitPrecheckSection.join('\n'),
     buildScopeAmendmentSection(storyId, targetPhase, state).join('\n'),
     (isBypass && targetPhase === 3) ? '## bypass 热修复说明\n本 Story 跳过 Phase 0-1，无 acceptance-criteria.json 与 task-dag.json，请直接围绕 git diff 做代码质量与风险审查。\n' : '',
-    fixLoopContext ? `## 修复回路上下文 (第 ${fixLoopContext.round}/${fixLoopContext.maxRounds} 轮)\n${fixLoopContext.instruction}\n受影响文件: ${fixLoopContext.affectedFiles.join(', ') || '(见 fix-request.json)'}\n` : '',
+    fixLoopContext
+      ? `## 修复回路上下文 (第 ${fixLoopContext.round}/${fixLoopContext.maxRounds} 轮)\n${fixLoopContext.instruction}\n受影响文件: ${fixLoopContext.affectedFiles.join(', ') || '(见 fix-request.json)'}\n` +
+        (fixLoopContext.archivedReviewPath
+          ? `上轮审查归档基线（含历史 WARNING/SUGGESTION）: \`${fixLoopContext.archivedReviewPath}\`\n`
+          : `⚠️ ${fixLoopContext.validRound ? `未找到上轮审查归档（archive/code-review-round${fixLoopContext.round}.archived）` : `fix-request.round 非法（${String(fixLoopContext.round)}/${fixLoopContext.maxRounds}）`}，历史 WARNING/SUGGESTION 基线不可用。\n`)
+      : '',
     incrementalFixSection,
     batchScope ? batchScope.lines.join('\n') : '',
     contractFilesToLoad.length > 0 ? `## 需读取的契约文件\n${contractFilesToLoad.map(p => `- \`${p}\``).join('\n')}\n` : '',

@@ -41,7 +41,7 @@ description: >
 ## 执行总览
 
 ```
-① node capture.js run --url <原型链接> --work-dir <storyDir>/prototype-work [--title <需求标题>]
+① node capture.js run --url <原型链接> --work-dir <storyDir>/prototype-work [--terminal pc|h5] [--title <需求标题>] [--full]
    ↓ 读 stdout 摘要 JSON（status / summary / resultFile / 逐页简表）；
      若需查看 needLlm[] / degradations[] / nextAction / 逐页全文，读 <storyDir>/prototype-work/capture-result.json
 ② status 为 ok / partial？ → 直接进第 ④ 步（partial 读 capture-result.json 中页内 degradations）

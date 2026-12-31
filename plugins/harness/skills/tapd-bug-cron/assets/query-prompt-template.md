@@ -45,7 +45,7 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 - N 超过 200 时按 100 个一批切片，每批都带 limit:200
 - current_owner 填 TAPD 昵称，模糊匹配多人字段（"黄德鹏;蔡杰鹏;" 能被 "蔡杰鹏" 命中）
 - fields 必须显式声明，否则 title / description 不返回
-- 状态**必须传英文 key**；传中文会返回 0 条。本项目枚举：new=新 / in_progress=接受处理 / assigned=已分配 / verified=已验证 / postponed=延期 / reopened=重新打开 / resolved=已解决 / rejected=已拒绝。
+- 状态**必须传英文 key**；传中文会返回 0 条。本项目枚举：new=新 / in_progress=接受/处理 / assigned=已分配 / verified=已验证 / postponed=延期 / reopened=重新打开 / resolved=已解决 / rejected=已拒绝。
   查询只认 new 与 reopened，其余状态不参与巡检
 
 【1-3】结果判定
@@ -87,28 +87,4 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 | {{TAPD_STORY_ID}} | TAPD 需求 id；有子需求时逗号拼接 | 1138260062001031479 |
 | {{OWNER}} | 缺陷处理人（匹配 `current_owner`） | 蔡杰鹏 |
 
-## 两次调用的设计依据
-
-| 步骤 | 调用 | 作用 |
-|------|------|------|
-| 1-1 | `get_related_bugs` | 唯一关联边界，拿 `N = data.length` 个 bug_id |
-| 1-2 | `get_bug` 带 `id`+`current_owner`+`status` | 三条件同层 AND，一次过滤完 |
-
-对比逐条查询：N=18 时从 19 次调用降到 2 次，且过滤在服务端完成，无需逐条人工判断。
-
-## 只查模式的边界（必须守住）
-
-| 动作 | 只查模式 |
-|------|:---:|
-| 调 TAPD 查询接口 | ✅ |
-| 输出文本清单 | ✅ |
-| 落盘 todo list | ❌ |
-| graphify / kb-query 分析 | ❌ |
-| 写 TAPD 评论 / 改状态 | ❌ |
-| 创建 Agent / Team | ❌ |
-| 改代码 / git 操作 | ❌ |
-
-## 只替换，不改结构
-
-步骤顺序和分支含义都是踩坑总结出来的（见 SKILL.md 与 references/建任务实操.md），局部删改会导致模型行为偏移。
-用户要求调整时，改占位或改单段内容，然后**整段重新生成**再创建任务。
+> 提示词代码块内已自包含查询口径与只读边界；只替换 `{{}}` 占位（或按需微调单段），不删改步骤结构。

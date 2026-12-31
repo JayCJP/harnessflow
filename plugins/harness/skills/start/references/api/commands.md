@@ -20,5 +20,5 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" archive-status <storyId
 
 所有子命令输出 JSON 到 stdout，并将结果写入 `debug.jsonl`（载荷层）。调试回放：
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/audit/debug-replay.js" <storyId> [--phase N] [--kind X] [--round N] [--verbose] [--card [seq]]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/audit/debug-replay.js" <storyId> [--phase N] [--kind X] [--since ISO] [--limit N] [--round N] [--verbose] [--json] [--card [seq]] [--out <file>]
 ```

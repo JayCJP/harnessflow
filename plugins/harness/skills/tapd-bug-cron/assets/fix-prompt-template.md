@@ -43,7 +43,7 @@
 get_related_bugs(workspace_id={{WORKSPACE_ID}}, options={"story_id": "{{TAPD_STORY_ID}}"})
 - workspace_id 必须是整数；story_id 蛇形且键名带双引号
 - 返回 data:[{bug_id,...}]，无 count → N = data.length；limit/page 被忽略，一次返回全量
-- N = 0 → 本轮 0 条，跳第 5 步出报告（不建流、不改任何文件）
+- N = 0 → 本轮 0 条，跳第 5 步零命中分支只输出摘要（不建流、不落盘、不改任何文件）
 
 【1-2】一次批量过滤（不要逐条循环）
 get_bug(workspace_id={{WORKSPACE_ID}}, options={
@@ -55,7 +55,7 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 })
 - id / current_owner / status 同层 AND，一次调用完成；id 必须放 options 里
 - limit 必须 >= N；N > 200 时按 100 一批切片，每批 limit:200
-- 状态必须传英文 key；本项目：new=新 / reopened=重新打开 / in_progress=接受处理 /
+- 状态必须传英文 key；本项目：new=新 / reopened=重新打开 / in_progress=接受/处理 /
   assigned=已分配 / verified=已验证 / postponed=延期 / resolved=已解决 / rejected=已拒绝
 - fields 必须显式声明，否则 title/description 不返回
 
@@ -111,8 +111,9 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
   输出「本轮无新增缺陷」并跳第 5 步，不建流、不推进。
 
 【3-2】e2e-state.json 不存在（首轮）
-  按 /start skill 入口 A 建流：mode = fixbugs，storyId 用 {{STORY_ID}}，
-  sources 填 tapdUrl / workspaceId / storyIdInTapd / owner。
+  按 /start skill 入口 A 建流：先写 {{PLANS_DIR}}/{{STORY_ID}}/story-info.json
+  （mode = "fixbugs"，sources 填 tapdUrl / workspaceId / storyIdInTapd / owner），
+  再执行 node "${CLAUDE_PLUGIN_ROOT}/scripts/commands/harness.js" start {{STORY_ID}} "{{STORY_TITLE}}"。
   **不要省略 storyId 让脚本自动生成**。
 
 【3-3】e2e-state.json 已存在
@@ -140,7 +141,8 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 
 ════════ 第 5 步：输出报告 ════════
 
-本轮必须输出（并写入 {{PLANS_DIR}}/{{STORY_ID}}/cron-report-<YYYYMMDD-HHmm>.md）：
+- **若本轮 0 条命中（N = 0 或筛选/对账后待处理数为 0）**：只在会话输出「本轮无符合条件的新缺陷（关联数 N = ...）」，**不落盘报告文件，不做其他动作**。
+- **若本轮有待处理缺陷（或需人工介入/锁跳过留痕）**：输出并写入 `{{PLANS_DIR}}/{{STORY_ID}}/cron-report-<YYYYMMDD-HHmm>.md`：
 
 1 锁检查结果：是否因进行中而跳过
 2 查询统计：关联数 N / 状态命中数 / 待处理数
@@ -150,12 +152,10 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 4 harness 执行结果：本轮到哪个 Phase、是否有 blocked / fix_loop
 5 待人工确认清单：bugId / 触发原因 / 待决问题
 
-若本轮 0 条命中：只输出「本轮无符合条件的新缺陷」+ 关联数 N，不做其他动作。
-
 ════════ 铁律 ════════
 
 - 🚫 不新建 storyId，永远复用 {{STORY_ID}}
-- 🚫 不手改 bug-list.json / e2e-state.json / .active-story
+- 🚫 不手改 bug-list.json / e2e-state.json / .active-story（建流后的 story-info.json 走 harness.js refresh-input）
 - 🚫 不删除 .active-story（清理激活状态只能由 /end 执行）
 - 🚫 不自行分析根因、不改代码、不建 Agent Team —— 这些是 harness 的职责
 - 🚫 不在未经用户确认的情况下自行执行 git commit / push（推进到 Phase 4 提交确认节点时暂停并输出待提交清单，等待人工确认）
@@ -173,28 +173,4 @@ get_bug(workspace_id={{WORKSPACE_ID}}, options={
 | `{{STORY_ID}}` | 本定时任务固定的工作流 Story ID | STORY-CRON-001031699 |
 | `{{PLANS_DIR}}` | 项目状态目录 | `.codebuddy/plans`（绝对路径，正斜杠） |
 
-## 四态分流的依据
-
-TAPD 只能告诉我们「它现在是 reopened」，不能告诉我们「这个 reopened 是不是我们修出来的」。
-判断依据在本地 `bug-list.json` 的 `writeback` 字段：
-
-| 字段 | 语义 |
-|------|------|
-| `writeback.commentedAt` | 我们上次写评论的时间 |
-| `writeback.commentKind` | 上次写的哪类评论（fixed / to_backend / to_collab / manual） |
-| `writeback.statusChangedAt` | 是否改过 TAPD 状态 |
-
-评论时间靠**实时调 `get_comments`** 获得，不在 `bug-list.json` 里存 `lastCommentAt` ——
-避免为单一用途给契约增加冗余字段。
-
-## 与旧版（自建 Agent Team）的区别
-
-| 维度 | 旧版 | 本版 |
-|------|------|------|
-| 修复实现 | 自建 planner/generator/evaluator Team | `/start fixbugs` 5 Phase 流水线 |
-| 状态信源 | `todo-list.md` + `.lock` + 指纹 | `bug-list.json` + `.active-story` |
-| 质量门控 | evaluator 主观四查 | AC 契约 + 原生底线门控 |
-| 提示词长度 | 392 行（内联整套流程） | ~150 行（大部分交给 harness） |
-
-旧版最大的问题是**两套状态机互相污染**（旧 skill 自己记录过这个坑）。
-整合后只有一个状态机，定时任务只负责「何时触发」。
+> 提示词代码块内已自包含全部运行规则（锁检查、查询口径、`reopened` 四态分流、建流入口与终态保护），**只替换 `{{}}` 占位，不增删步骤**。

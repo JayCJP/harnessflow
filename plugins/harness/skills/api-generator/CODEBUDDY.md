@@ -69,7 +69,7 @@ test-parser.js              -- 集成测试/调试脚本（硬编码测试数据
 1. **operationId 清理**（`swagger-parser.js`：`generateJSDoc` / `deriveInterfaceName` / `generateTypeScript`）：移除 `_1`/`_2` 数字后缀和 `UsingPOST`/`UsingGET` 等方法后缀
 2. **Git Bash 路径兼容**（`scripts/index.js`：`sanitizePath()`）：处理 Git Bash 将 `/api/xxx` 转为 `D:/path/to/api/xxx` 的问题
 3. **/ai-dev 前缀兜底**（`scripts/index.js`：路径提取逻辑）：路径未命中时自动尝试添加/移除 `/ai-dev` 前缀
-4. **生成的函数使用模板变量**：`${ai_url}` 作为 baseURL 前缀，由调用方所在项目提供
+4. **默认模板约定（调用项目可按需替换）**：生成的函数默认以 `${ai_url}` 作 baseURL 前缀并默认对 `ApiResponse` 包装解包，这属于当前脚本的默认生成模板约定而非通用项目前提；集成到具体业务仓库时按目标项目请求封装调整。
 
 ## 执行原则（来自 SKILL.md）
 

@@ -18,7 +18,7 @@
 |---|---|---|
 | `get_bug` 的 `owner` / `story_id` 恒为空 | 用它们过滤=永远 0 条 | 处理人用 `current_owner`；不要用 `get_bug({story_id})` |
 | 状态参数传中文 | `"待解决\|重新打开"` 返回 0 条 | **必须传英文 key**：查询 `new\|reopened`，回写 `in_progress` |
-| `get_bug` 默认 `limit=10` | `data` 被截断，但 `count` 是真实匹配数 | `limit` 传 `>= N`，用 `count` 对账 |
+| `get_bug` 默认 `limit=10` | `data` 被截断，但 `count` 是真实匹配数 | `limit` 传 `>= N`（`N > 200` 时按 100 一批切片，每批带 `limit: 200`），用 `count` 对账 |
 | 逐条 `get_bug` 补详情 | 浪费 N 次调用 | `id` + `current_owner` + `status` 是**同层 AND**，一次批量搞定 |
 | `fields` 不声明 | `title` / `description` 不返回 | 必须显式列出需要的字段 |
 | `get_related_bugs` 无 `count` | 数量就是 `data.length` | 别找 count；`limit`/`page` 也会被忽略 |
@@ -50,7 +50,7 @@
 get_related_bugs(38260062, {"story_id": "<主需求ID,子需求ID...>"})
 // → data:[{bug_id,...}]，N = data.length
 
-// 2. 一次批量过滤（三条件同层 AND）
+// 2. 一次批量过滤（三条件同层 AND；N > 200 时按 100 一批切片，每批带 limit: 200）
 get_bug(38260062, {
   "id": "<N 个 bug_id 逗号拼接>",
   "current_owner": "<姓名>",

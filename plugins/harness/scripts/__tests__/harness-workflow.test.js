@@ -212,8 +212,37 @@ ok('fix-loop 增量修复模式下 next 仍返回顶层 agentPrompt 且含裁决
   next2Inc.agentPrompt.includes('最多 10000 条'))
 ok('fix-loop 生成 fix-request.json', fs.existsSync(path.join(dir, 'fix-request.json')))
 
-// 修复后回到 Phase 3 并验证 amend-scope
+// 修复后回到 Phase 3 并验证 fix-loop 审查上下文注入归档基线、round 2 与缺失告警及 amend-scope
 ok('修复完成推进回 Phase 3', harness.advancePhase('S-RUN', 3).exitCode === 0)
+const next3FixReview = harness.nextStep('S-RUN')
+ok('Phase 3 fix-loop (round 1) prompt 注入上轮审查归档路径',
+  next3FixReview.status === 'ready' &&
+  next3FixReview.nextAgent === 'code-reviewer' &&
+  next3FixReview.fixLoopContext?.validRound === true &&
+  next3FixReview.agentPrompt.includes('archive/code-review-round1.archived'))
+
+// 验证归档缺失或 round 2 时 prompt 显式处理
+const round1ArchivePath = path.join(dir, 'archive', 'code-review-round1.archived')
+const round1Backup = fs.readFileSync(round1ArchivePath, 'utf-8')
+fs.unlinkSync(round1ArchivePath)
+const next3MissingArch = harness.nextStep('S-RUN')
+ok('归档缺失时 Phase 3 prompt 明示历史基线不可用',
+  next3MissingArch.fixLoopContext?.archivedReviewMissing === true &&
+  next3MissingArch.agentPrompt.includes('历史 WARNING/SUGGESTION 基线不可用'))
+fs.writeFileSync(round1ArchivePath, round1Backup, 'utf-8')
+
+// 模拟 round 2 再次打回后回 Phase 3 注入 code-review-round2.archived
+fs.writeFileSync(path.join(dir, 'code-review.json'), JSON.stringify({
+  issues: [{ id: 'B1', severity: 'BLOCKER', status: 'open', file: 'src/Export.vue', title: '仍缺重试保护' }]
+}, null, 2))
+const fl2 = harness.runFixLoop('S-RUN')
+ok('fix-loop round 2 成功回退 Phase 2', fl2.exitCode === 0 && fl2.output.round === 2)
+ok('round 2 修复完成推进回 Phase 3', harness.advancePhase('S-RUN', 3).exitCode === 0)
+const next3Round2 = harness.nextStep('S-RUN')
+ok('Phase 3 fix-loop (round 2) prompt 注入 archive/code-review-round2.archived',
+  next3Round2.fixLoopContext?.round === 2 &&
+  next3Round2.agentPrompt.includes('archive/code-review-round2.archived'))
+
 const amend = harness.amendScope('S-RUN', ['src/utils/csv.js'])
 ok('amend-scope 成功追加范围外文件到 task-dag.json', amend.ok && amend.added.length === 1)
 

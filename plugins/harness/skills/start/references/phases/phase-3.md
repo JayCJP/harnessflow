@@ -7,5 +7,5 @@
   - 存在 `fix-request.json` 时同步检查 `fix-verification.json`（`fixes[]`）。
 - **Phase 3 授权写操作**：
   - 范围外文件确属必需 → 调用 `harness.js amend-scope <storyId> <file1> [file2...]` 补齐 `task-dag.json` 的 `files[]`。
-  - `fixbugs` 验收通过回写 TAPD → 调用 `tapd-writeback.js <storyId> --record <bugId> --kind fixed [--status-changed]` 登记凭证。
+  - `fixbugs` 验收通过回写 TAPD → 仅处理 `category=frontend` 条目：先 `tapd-writeback.js <storyId> --check-status-map '<JSON>'` 校验 `in_progress` 映射，再用 `--compose fixed|manual` 生成正文通过 TAPD MCP 写评论/置 `in_progress`，最后 `--record <bugId> --kind fixed|manual [--status-changed]` 登记凭证。
 - **归档保护**：已归档 Story 禁止 `fix-loop`，需先 `harness.js restore <storyId>`。
